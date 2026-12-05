@@ -18,15 +18,16 @@ jobs:
         with:
           python-version: "3.11"
 
+      
       - name: Cache Buildozer & Android SDK/NDK
         uses: actions/cache@v4
         with:
           path: |
             ~/.buildozer
             ~/.gradle
-          key: buildozer-android-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
-          restore-keys: |
-            buildozer-android-${{ runner.os }}-
+          key: buildozer-android-v2-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+
+        
 
       - name: Install system dependencies
         run: |
