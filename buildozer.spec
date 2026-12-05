@@ -1,5 +1,5 @@
 [app]
-title = GlassClock
+itle = GlassClock
 package.name = glassclock
 package.domain = org.glassclock.app
 
