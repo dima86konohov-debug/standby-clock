@@ -4,7 +4,7 @@ package.name = glassclock
 package.domain = org.glassclock.app
 
 source.dir = .
-source.include_exts = py,png,jpg,kv,ttf,otf,json
+source.include_exts = py,png,jpg,kv,ttf,otf,json,mp3,ogg,wav
 
 version = 1.0.0
 
