@@ -36,19 +36,32 @@ jobs:
           pip install --upgrade pip setuptools wheel
           pip install buildozer==1.6.0 cython==0.29.36
 
+      - name: Патч Buildozer (игнор rc-версий build-tools)
+        run: |
+          python - <<'EOF'
+          import pathlib, buildozer.targets.android as m
+          p = pathlib.Path(m.__file__)
+          s = p.read_text()
+          old = "build_tools_versions.append(parse(version))"
+          new = "if '-' not in version: build_tools_versions.append(parse(version))"
+          assert old in s, "Target line not found in android.py"
+          p.write_text(s.replace(old, new, 1))
+          print("Patched:", p)
+          EOF
+
       - name: Кэш Android SDK и NDK
         uses: actions/cache@v4
         with:
           path: |
             .buildozer
             ~/.buildozer
-          key: ${{ runner.os }}-buildozer-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-v2-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            ${{ runner.os }}-buildozer-
+            ${{ runner.os }}-buildozer-v2-
 
       - name: Сборка APK
         run: |
-          yes | buildozer -v android debug
+          buildozer -v android debug
 
       - name: Загрузка APK в артефакты
         uses: actions/upload-artifact@v4
