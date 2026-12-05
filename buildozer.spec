@@ -13,7 +13,7 @@ requirements = python3,kivy==2.3.1,pillow,openssl,certifi,pyjnius
 orientation = all
 fullscreen = 1
 
-android.permissions = INTERNET,WAKE_LOCK,com.android.alarm.permission.SET_ALARM
+android.permissions = INTERNET,WAKE_LOCK,VIBRATE,com.android.alarm.permission.SET_ALARM
 android.wakelock = True
 
 p4a.branch = develop
