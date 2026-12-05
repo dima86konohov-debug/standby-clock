@@ -3,13 +3,16 @@ import math
 import os
 import re
 import ssl
+import struct
 import threading
 import urllib.parse
 import urllib.request
-from datetime import datetime
+import wave
+from datetime import datetime, timedelta
 
 from kivy.app import App
 from kivy.clock import Clock
+from kivy.core.audio import SoundLoader
 from kivy.core.window import Window
 from kivy.graphics import (
     Color,
@@ -52,6 +55,8 @@ except ImportError:
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FONTS_ROOT = os.path.join(BASE_DIR, "fonts")
 CLOCK_DIGITS_DIR = os.path.join(FONTS_ROOT, "clock_digits")
+SOUNDS_DIR = os.path.join(BASE_DIR, "sounds")
+SYSTEM_SOUND_ID = "__system__"
 
 
 THEMES = [
@@ -68,6 +73,7 @@ THEMES = [
         "card_border": (1, 1, 1, 0.28),
         "text": (0.96, 0.99, 1.0, 0.95),
         "subtext": (0.82, 0.92, 0.98, 0.80),
+        "accent": (0.28, 0.80, 0.96, 0.95),
     },
     {
         "name": "StandBy Night (OLED)",
@@ -82,6 +88,7 @@ THEMES = [
         "card_border": (1.0, 0.32, 0.26, 0.45),
         "text": (1.0, 0.30, 0.24, 0.95),
         "subtext": (0.88, 0.24, 0.20, 0.75),
+        "accent": (1.0, 0.28, 0.22, 0.95),
     },
     {
         "name": "iOS Sunset Mesh",
@@ -96,6 +103,7 @@ THEMES = [
         "card_border": (1, 0.86, 0.78, 0.34),
         "text": (1.0, 0.95, 0.93, 0.95),
         "subtext": (0.95, 0.82, 0.80, 0.80),
+        "accent": (1.0, 0.62, 0.42, 0.95),
     },
     {
         "name": "Deep Emerald",
@@ -110,6 +118,7 @@ THEMES = [
         "card_border": (0.72, 1, 0.90, 0.32),
         "text": (0.94, 1.0, 0.97, 0.95),
         "subtext": (0.76, 0.92, 0.86, 0.78),
+        "accent": (0.28, 0.90, 0.66, 0.95),
     },
     {
         "name": "Midnight Violet",
@@ -124,6 +133,7 @@ THEMES = [
         "card_border": (0.84, 0.72, 1.0, 0.32),
         "text": (0.97, 0.94, 1.0, 0.96),
         "subtext": (0.82, 0.76, 0.96, 0.80),
+        "accent": (0.74, 0.50, 1.0, 0.95),
     },
     {
         "name": "Cyber Mint",
@@ -138,6 +148,7 @@ THEMES = [
         "card_border": (0.55, 1.0, 0.88, 0.34),
         "text": (0.92, 1.0, 0.98, 0.96),
         "subtext": (0.72, 0.94, 0.89, 0.80),
+        "accent": (0.22, 0.95, 0.82, 0.95),
     },
     {
         "name": "Amber Gold",
@@ -152,6 +163,7 @@ THEMES = [
         "card_border": (1.0, 0.82, 0.48, 0.34),
         "text": (1.0, 0.96, 0.86, 0.96),
         "subtext": (0.95, 0.85, 0.66, 0.80),
+        "accent": (1.0, 0.72, 0.24, 0.95),
     },
     {
         "name": "Arctic Ice",
@@ -166,6 +178,7 @@ THEMES = [
         "card_border": (0.86, 0.95, 1.0, 0.36),
         "text": (0.98, 1.0, 1.0, 0.96),
         "subtext": (0.84, 0.93, 1.0, 0.82),
+        "accent": (0.52, 0.84, 1.0, 0.95),
     },
     {
         "name": "Rose Quartz",
@@ -180,6 +193,7 @@ THEMES = [
         "card_border": (1.0, 0.76, 0.88, 0.34),
         "text": (1.0, 0.94, 0.97, 0.96),
         "subtext": (0.96, 0.80, 0.88, 0.80),
+        "accent": (1.0, 0.48, 0.72, 0.95),
     },
     {
         "name": "Pure Stealth OLED",
@@ -194,6 +208,7 @@ THEMES = [
         "card_border": (0.65, 0.68, 0.75, 0.30),
         "text": (0.92, 0.94, 0.98, 0.95),
         "subtext": (0.68, 0.72, 0.78, 0.78),
+        "accent": (0.72, 0.76, 0.84, 0.95),
     },
 ]
 
@@ -209,14 +224,22 @@ UI_FONT_NAMES = {
     "clock_bold.ttf",
     "clock.ttf",
 }
+FONT_EXTS = (".ttf", ".otf")
+SOUND_EXTS = (".mp3", ".ogg", ".wav")
 
 
-def _natural_font_sort_key(path):
+def _natural_sort_key(path):
     name = os.path.basename(path).lower()
     return [
         int(part) if part.isdigit() else part
         for part in re.split(r"(\d+)", name)
     ]
+
+
+def clean_display_name(path):
+    base = os.path.basename(path)
+    stem, _ = os.path.splitext(base)
+    return stem.replace("_", " ")
 
 
 def make_wave_texture(theme, w=48, h=96):
@@ -305,23 +328,41 @@ def discover_clock_digit_fonts():
     if os.path.isdir(CLOCK_DIGITS_DIR):
         for root_dir, _, files in os.walk(CLOCK_DIGITS_DIR):
             for fname in sorted(files):
-                if fname.lower().endswith(".ttf"):
+                if fname.lower().endswith(FONT_EXTS):
                     found.append(os.path.join(root_dir, fname))
-        found.sort(key=_natural_font_sort_key)
-        if found:
-            return found
+        found.sort(key=_natural_sort_key)
 
     if os.path.isdir(FONTS_ROOT):
+        extra = []
         for root_dir, _, files in os.walk(FONTS_ROOT):
-            if os.path.abspath(root_dir) == os.path.abspath(CLOCK_DIGITS_DIR):
+            if os.path.abspath(root_dir).startswith(os.path.abspath(CLOCK_DIGITS_DIR)):
                 continue
             for fname in sorted(files):
                 low = fname.lower()
-                if low.endswith(".ttf") and low not in UI_FONT_NAMES:
-                    found.append(os.path.join(root_dir, fname))
-        found.sort(key=_natural_font_sort_key)
+                if low.endswith(FONT_EXTS) and low not in UI_FONT_NAMES:
+                    extra.append(os.path.join(root_dir, fname))
+        extra.sort(key=_natural_sort_key)
+        found.extend(extra)
 
     return found
+
+
+def discover_alarm_sounds():
+    found = []
+    if os.path.isdir(SOUNDS_DIR):
+        for root_dir, _, files in os.walk(SOUNDS_DIR):
+            for fname in sorted(files):
+                if fname.lower().endswith(SOUND_EXTS):
+                    found.append(os.path.join(root_dir, fname))
+        found.sort(key=_natural_sort_key)
+    return [SYSTEM_SOUND_ID] + found
+
+
+def sound_display_name(sound_id):
+    if sound_id == SYSTEM_SOUND_ID or not sound_id:
+        return "Системная"
+    return clean_display_name(sound_id)
+
 
 def get_digits_font():
     fonts = discover_clock_digit_fonts()
@@ -341,9 +382,10 @@ def http_get_json(url, timeout=10):
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
-def open_android_alarm(hour, minute, label="StandBy Clock", open_list_only=False):
+
+def open_android_clock_app():
     if platform != "android":
-        return False, "Встроенный будильник доступен на устройстве Android"
+        return False
     try:
         from android.runnable import run_on_ui_thread
         from jnius import autoclass
@@ -351,33 +393,245 @@ def open_android_alarm(hour, minute, label="StandBy Clock", open_list_only=False
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
         Intent = autoclass("android.content.Intent")
         AlarmClock = autoclass("android.provider.AlarmClock")
-
-        if open_list_only:
-            intent = Intent(AlarmClock.ACTION_SHOW_ALARMS)
-        else:
-            intent = Intent(AlarmClock.ACTION_SET_ALARM)
-            intent.putExtra(AlarmClock.EXTRA_HOUR, int(hour))
-            intent.putExtra(AlarmClock.EXTRA_MINUTES, int(minute))
-            intent.putExtra(AlarmClock.EXTRA_MESSAGE, str(label))
-            intent.putExtra(AlarmClock.EXTRA_SKIP_UI, False)
-
         activity = PythonActivity.mActivity
 
         @run_on_ui_thread
-        def _start_alarm_activity():
+        def _launch():
             try:
-                activity.startActivity(intent)
+                activity.startActivity(Intent(AlarmClock.ACTION_SHOW_ALARMS))
             except Exception:
-                try:
-                    fallback = Intent(AlarmClock.ACTION_SHOW_ALARMS)
-                    activity.startActivity(fallback)
-                except Exception:
-                    pass
+                pass
 
-        _start_alarm_activity()
-        return True, f"Будильник {int(hour):02d}:{int(minute):02d} передан в систему"
-    except Exception as e:
-        return False, f"Не удалось открыть будильник: {e}"
+        _launch()
+        return True
+    except Exception:
+        return False
+
+
+class AlarmAudioController:
+    """Играет системный будильник или свой файл из sounds/ по каналу будильника + вибрация."""
+
+    def __init__(self, data_dir):
+        self.data_dir = data_dir
+        self._ringtone = None
+        self._media_player = None
+        self._kivy_sound = None
+        self._loop_ev = None
+        self._vibrator = None
+
+    def _ensure_fallback_wav(self):
+        wav_path = os.path.join(self.data_dir, "alarm_chime.wav")
+        if os.path.exists(wav_path):
+            return wav_path
+        os.makedirs(self.data_dir, exist_ok=True)
+        sr = 22050
+        dur = 1.6
+        n = int(sr * dur)
+        frames = bytearray()
+        for i in range(n):
+            t = i / sr
+            if (0.0 <= t < 0.28) or (0.38 <= t < 0.68):
+                local_t = t if t < 0.28 else (t - 0.38)
+                env = min(1.0, local_t / 0.02) * math.exp(-local_t * 3.5)
+                val = (
+                    0.55 * math.sin(2 * math.pi * 880 * t)
+                    + 0.35 * math.sin(2 * math.pi * 1318.5 * t)
+                ) * env
+            else:
+                val = 0.0
+            sample = max(-32767, min(32767, int(val * 26000)))
+            frames.extend(struct.pack("<h", sample))
+        with wave.open(wav_path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(bytes(frames))
+        return wav_path
+
+    def _play_android_custom_file(self, filepath):
+        try:
+            from jnius import autoclass
+
+            MediaPlayer = autoclass("android.media.MediaPlayer")
+            AudioAttributesBuilder = autoclass(
+                "android.media.AudioAttributes$Builder"
+            )
+            AudioAttributes = autoclass("android.media.AudioAttributes")
+            AudioManager = autoclass("android.media.AudioManager")
+            BuildVersion = autoclass("android.os.Build$VERSION")
+
+            mp = MediaPlayer()
+            if BuildVersion.SDK_INT >= 21:
+                attrs = (
+                    AudioAttributesBuilder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                )
+                mp.setAudioAttributes(attrs)
+            else:
+                mp.setAudioStreamType(AudioManager.STREAM_ALARM)
+
+            mp.setDataSource(filepath)
+            mp.setLooping(True)
+            mp.prepare()
+            mp.start()
+            self._media_player = mp
+            return True
+        except Exception:
+            return False
+
+    def _play_android_system_ringtone(self):
+        try:
+            from jnius import autoclass
+
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            RingtoneManager = autoclass("android.media.RingtoneManager")
+            AudioAttributesBuilder = autoclass(
+                "android.media.AudioAttributes$Builder"
+            )
+            AudioAttributes = autoclass("android.media.AudioAttributes")
+            BuildVersion = autoclass("android.os.Build$VERSION")
+
+            ctx = PythonActivity.mActivity
+            uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            if uri is None:
+                uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            if uri is not None:
+                rt = RingtoneManager.getRingtone(ctx, uri)
+                if rt is not None:
+                    if BuildVersion.SDK_INT >= 21:
+                        attrs = (
+                            AudioAttributesBuilder()
+                            .setUsage(AudioAttributes.USAGE_ALARM)
+                            .setContentType(
+                                AudioAttributes.CONTENT_TYPE_SONIFICATION
+                            )
+                            .build()
+                        )
+                        rt.setAudioAttributes(attrs)
+                    if BuildVersion.SDK_INT >= 28:
+                        rt.setLooping(True)
+                    rt.play()
+                    self._ringtone = rt
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _start_vibrator(self):
+        if platform != "android":
+            return
+        try:
+            from jnius import autoclass
+
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Context = autoclass("android.content.Context")
+            vib = PythonActivity.mActivity.getSystemService(
+                Context.VIBRATOR_SERVICE
+            )
+            if vib is not None and vib.hasVibrator():
+                self._vibrator = vib
+                self._vibrate_once()
+        except Exception:
+            self._vibrator = None
+
+    def start(self, sound_choice=SYSTEM_SOUND_ID):
+        self.stop()
+        played_android = False
+        has_custom = (
+            sound_choice
+            and sound_choice != SYSTEM_SOUND_ID
+            and os.path.exists(sound_choice)
+        )
+
+        if platform == "android":
+            if has_custom:
+                played_android = self._play_android_custom_file(sound_choice)
+            if not played_android:
+                played_android = self._play_android_system_ringtone()
+            self._start_vibrator()
+
+        if not played_android:
+            target_path = (
+                sound_choice if has_custom else self._ensure_fallback_wav()
+            )
+            try:
+                snd = SoundLoader.load(target_path)
+                if snd is None and has_custom:
+                    snd = SoundLoader.load(self._ensure_fallback_wav())
+                if snd is not None:
+                    snd.loop = True
+                    snd.volume = 1.0
+                    snd.play()
+                    self._kivy_sound = snd
+            except Exception:
+                pass
+
+        self._loop_ev = Clock.schedule_interval(self._tick, 1.5)
+
+    def _vibrate_once(self):
+        if self._vibrator is None:
+            return
+        try:
+            from jnius import autoclass
+
+            BuildVersion = autoclass("android.os.Build$VERSION")
+            if BuildVersion.SDK_INT >= 26:
+                VibrationEffect = autoclass("android.os.VibrationEffect")
+                eff = VibrationEffect.createOneShot(
+                    450, VibrationEffect.DEFAULT_AMPLITUDE
+                )
+                self._vibrator.vibrate(eff)
+            else:
+                self._vibrator.vibrate(450)
+        except Exception:
+            pass
+
+    def _tick(self, dt):
+        if self._ringtone is not None:
+            try:
+                if not self._ringtone.isPlaying():
+                    self._ringtone.play()
+            except Exception:
+                pass
+        self._vibrate_once()
+
+    def stop(self):
+        if self._loop_ev is not None:
+            self._loop_ev.cancel()
+            self._loop_ev = None
+        if self._media_player is not None:
+            try:
+                if self._media_player.isPlaying():
+                    self._media_player.stop()
+            except Exception:
+                pass
+            try:
+                self._media_player.release()
+            except Exception:
+                pass
+            self._media_player = None
+        if self._ringtone is not None:
+            try:
+                if self._ringtone.isPlaying():
+                    self._ringtone.stop()
+            except Exception:
+                pass
+            self._ringtone = None
+        if self._vibrator is not None:
+            try:
+                self._vibrator.cancel()
+            except Exception:
+                pass
+            self._vibrator = None
+        if self._kivy_sound is not None:
+            try:
+                self._kivy_sound.stop()
+            except Exception:
+                pass
+            self._kivy_sound = None
+
 
 class PillButton(Button):
     def __init__(self, bg_rgba=(1, 1, 1, 0.14), radius=16, **kwargs):
@@ -482,16 +736,19 @@ class AlarmIcon(Widget):
 
 
 class AlarmBadge(BoxLayout):
-    def __init__(self, theme, hour=7, minute=0, on_tap=None, **kwargs):
+    def __init__(
+        self, theme, hour=7, minute=0, enabled=False, on_tap=None, **kwargs
+    ):
         super().__init__(
             orientation="horizontal",
             spacing=dp(6),
             padding=[dp(10), dp(4), dp(11), dp(4)],
             size_hint=(None, None),
-            size=(dp(92), dp(32)),
+            size=(dp(96), dp(32)),
             **kwargs,
         )
         self.theme = theme
+        self.enabled = enabled
         self.on_tap = on_tap
         self._pressed = False
 
@@ -506,7 +763,7 @@ class AlarmBadge(BoxLayout):
             font_name=get_font(bold=True),
             font_size=sp(14),
             size_hint=(None, 1),
-            width=dp(48),
+            width=dp(52),
             halign="left",
             valign="middle",
             color=theme["text"],
@@ -518,13 +775,21 @@ class AlarmBadge(BoxLayout):
         self.bind(pos=self._redraw, size=self._redraw)
         self._redraw()
 
-    def set_time(self, hour, minute):
+    def set_state(self, hour, minute, enabled):
+        self.enabled = enabled
         self.time_lbl.text = f"{int(hour):02d}:{int(minute):02d}"
+        self._apply_colors()
 
     def set_theme(self, theme):
         self.theme = theme
-        self.icon.set_color(theme["text"])
-        self.time_lbl.color = theme["text"]
+        self._apply_colors()
+
+    def _apply_colors(self):
+        c = self.theme["accent"] if self.enabled else self.theme["subtext"]
+        self.icon.set_color(c)
+        self.time_lbl.color = (
+            self.theme["text"] if self.enabled else self.theme["subtext"]
+        )
         self._redraw()
 
     def on_touch_down(self, touch):
@@ -547,14 +812,16 @@ class AlarmBadge(BoxLayout):
     def _redraw(self, *args):
         self.canvas.before.clear()
         r = self.height * 0.5
+        border = self.theme["accent"] if self.enabled else self.theme["card_border"]
         with self.canvas.before:
             Color(*self.theme["card_bg"])
             RoundedRectangle(pos=self.pos, size=self.size, radius=[r])
-            Color(*self.theme["card_border"])
+            Color(*border)
             Line(
                 rounded_rectangle=(self.x, self.y, self.width, self.height, r),
-                width=dp(0.9),
+                width=dp(1.2 if self.enabled else 0.9),
             )
+
 
 class GlassCard(BoxLayout):
     def __init__(self, theme, radius=26, on_tap=None, **kwargs):
@@ -594,80 +861,63 @@ class GlassCard(BoxLayout):
             )
 
 
-class ColonDots(Widget):
-    def __init__(self, color=(1, 1, 1, 0.8), **kwargs):
-        super().__init__(**kwargs)
-        self.dot_color = color
-        self.dot_d = dp(10)
-        self.dot_gap = dp(24)
-        self.bind(pos=self._redraw, size=self._redraw)
+class GlassClockDisplay(Widget):
+    """Чистый Widget без вмешательства FloatLayout: сам контролирует дату, цифры и двоеточие при любом повороте."""
 
-    def set_style(self, color=None, dot_d=None, gap=None):
-        if color is not None:
-            self.dot_color = color
-        if dot_d is not None:
-            self.dot_d = dot_d
-        if gap is not None:
-            self.dot_gap = gap
-        self._redraw()
-
-    def _redraw(self, *args):
-        self.canvas.clear()
-        cx, cy = self.center_x, self.center_y
-        d = self.dot_d
-        r = d * 0.5
-        with self.canvas:
-            Color(*self.dot_color)
-            Ellipse(pos=(cx - r, cy + self.dot_gap - r), size=(d, d))
-            Ellipse(pos=(cx - r, cy - self.dot_gap - r), size=(d, d))
-
-
-class GlassClockDisplay(FloatLayout):
     def __init__(
         self,
         font_name,
-        has_tall_font,
         theme,
+        stretch_digits=True,
         glass_mode=True,
         on_digits_tap=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
         self.font_name = font_name
-        self.has_tall_font = has_tall_font
         self.theme = theme
+        self.stretch_digits = stretch_digits
         self.glass_mode = glass_mode
         self.on_digits_tap = on_digits_tap
-        self._last_hhmm = ""
-        self._last_metrics = None
+
+        self._last_hhmm = "00:00"
+        self._last_date = ""
+        self._built_box_size = None
         self._tex_cache = {}
+        self._font_metrics_cache = {}
+        self._colon_visible = True
+
+        self.date_lbl = Label(
+            text="",
+            font_name=get_font(bold=True),
+            font_size=sp(19),
+            size_hint=(None, None),
+            halign="center",
+            valign="middle",
+            color=theme["text"],
+        )
+        self.add_widget(self.date_lbl)
+
+        self.digit_images = []
         self.digit_labels = []
         self.scales = []
-        self.glass_images = []
 
-        x_slots = [0.155, 0.355, 0.645, 0.845]
-        use_glass = bool(
-            HAS_PIL and self.glass_mode and os.path.exists(self.font_name)
-        )
-
-        if use_glass:
-            for x_pos in x_slots:
+        if HAS_PIL:
+            for _ in range(4):
                 img = ImageWidget(
                     allow_stretch=True,
                     keep_ratio=False,
                     size_hint=(None, None),
-                    pos_hint={"center_x": x_pos, "center_y": 0.50},
                 )
-                self.glass_images.append(img)
+                self.digit_images.append(img)
                 self.add_widget(img)
         else:
-            for x_pos in x_slots:
+            for _ in range(4):
                 lbl = Label(
                     text="0",
                     font_name=font_name,
                     color=theme["clock_fill"],
                     size_hint=(None, None),
-                    pos_hint={"center_x": x_pos, "center_y": 0.50},
                 )
                 with lbl.canvas.before:
                     PushMatrix()
@@ -687,16 +937,28 @@ class GlassClockDisplay(FloatLayout):
                 self.scales.append(sc)
                 self.add_widget(lbl)
 
-        self.colon = ColonDots(
-            color=theme["clock_fill"],
-            size_hint=(None, None),
-            size=(dp(24), dp(72)),
-            pos_hint={"center_x": 0.50, "center_y": 0.50},
-        )
-        self.add_widget(self.colon)
+        with self.canvas.after:
+            self._colon_color = Color(*theme["clock_fill"])
+            self._dot_top = Ellipse(pos=(0, 0), size=(dp(10), dp(10)))
+            self._dot_bot = Ellipse(pos=(0, 0), size=(dp(10), dp(10)))
+
+        self.bind(pos=self._schedule_layout, size=self._schedule_layout)
+
+    def _schedule_layout(self, *args):
+        if self.width < 40 or self.height < 40:
+            return
+        self._apply_layout(0)
+        Clock.unschedule(self._apply_layout)
+        Clock.unschedule(self._settle_layout)
+        Clock.schedule_once(self._apply_layout, 0.08)
+        Clock.schedule_once(self._settle_layout, 0.25)
+
+    def _settle_layout(self, dt):
+        self._built_box_size = None
+        self._apply_layout(0)
 
     def _is_digit_hit(self, pos):
-        return any(w.collide_point(*pos) for w in self.glass_images) or any(
+        return any(w.collide_point(*pos) for w in self.digit_images) or any(
             w.collide_point(*pos) for w in self.digit_labels
         )
 
@@ -706,76 +968,189 @@ class GlassClockDisplay(FloatLayout):
             return True
         return super().on_touch_down(touch)
 
-    def set_font_file(self, font_path, has_tall_font=True):
+    def set_font_file(self, font_path):
         self.font_name = font_path
-        self.has_tall_font = has_tall_font
         self._tex_cache.clear()
-
-        for img in self.glass_images:
+        self._font_metrics_cache.clear()
+        self._built_box_size = None
+        for img in self.digit_images:
             img.texture = None
         for lbl in self.digit_labels:
             lbl.font_name = font_path
+        self._apply_layout(0)
 
-        if self._last_metrics:
-            box_w, vis_h, _ = self._last_metrics
-            self.update_layout_metrics(box_w, vis_h)
-        elif self._last_hhmm:
-            self._refresh_digits(self._last_hhmm)
+    def set_stretch_mode(self, stretch_digits):
+        self.stretch_digits = bool(stretch_digits)
+        self._tex_cache.clear()
+        self._built_box_size = None
+        self._apply_layout(0)
 
-    def _build_glass_digit_texture(self, ch, px_w, px_h, base_rgba, border_rgba):
-        w = max(32, int(px_w))
-        h = max(64, int(px_h))
-        key = (ch, w, h, base_rgba, border_rgba, self.font_name)
+    def set_glass_mode(self, glass_mode):
+        self.glass_mode = bool(glass_mode)
+        self._tex_cache.clear()
+        self._built_box_size = None
+        self._apply_layout(0)
+
+    def set_theme(self, theme):
+        self.theme = theme
+        self._tex_cache.clear()
+        self._built_box_size = None
+        self.date_lbl.color = theme["text"]
+        for lbl in self.digit_labels:
+            lbl.color = theme["clock_fill"]
+        self._update_colon_color()
+        self._apply_layout(0)
+
+    def set_date_str(self, text):
+        if text != self._last_date:
+            self._last_date = text
+            self.date_lbl.text = text
+
+    def set_time_str(self, hhmm):
+        if hhmm == self._last_hhmm and (
+            not self.digit_images or self.digit_images[0].texture is not None
+        ):
+            return
+        self._last_hhmm = hhmm
+        self._refresh_digits(hhmm)
+
+    def set_colon_visible(self, visible):
+        self._colon_visible = bool(visible)
+        self._update_colon_color()
+        self.canvas.ask_update()
+
+    def _update_colon_color(self):
+        base = self.theme["clock_fill"]
+        self._colon_color.rgba = (
+            base[0],
+            base[1],
+            base[2],
+            base[3] if self._colon_visible else 0.0,
+        )
+
+    def _get_ref_font_info(self):
+        if self.font_name in self._font_metrics_cache:
+            return self._font_metrics_cache[self.font_name]
+
+        ref_sz = 200
+        try:
+            pil_font = ImageFont.truetype(self.font_name, size=ref_sz)
+            dummy = Image.new("L", (16, 16), 0)
+            draw = ImageDraw.Draw(dummy)
+            b8 = draw.textbbox((0, 0), "8", font=pil_font)
+            ref_w = max(20, b8[2] - b8[0])
+            ref_h = max(40, b8[3] - b8[1])
+            top8 = b8[1]
+            use_pil_font = True
+        except Exception:
+            ref_w, ref_h, top8, use_pil_font = 110, 145, 25, False
+
+        info = (ref_sz, ref_w, ref_h, top8, use_pil_font)
+        self._font_metrics_cache[self.font_name] = info
+        return info
+
+    def _compute_pil_scales(self, box_w, avail_h):
+        ref_sz, ref_w, ref_h, _, _ = self._get_ref_font_info()
+        if self.stretch_digits:
+            target_h = min(avail_h * 0.86, box_w * 0.96)
+            max_w = box_w * 0.175
+            scale_y = target_h / ref_h
+            scale_x = max_w / ref_w
+        else:
+            max_w = box_w * 0.175
+            max_h = min(avail_h * 0.72, box_w * 0.56)
+            scale = min(max_w / ref_w, max_h / ref_h)
+            scale_x = scale
+            scale_y = scale
+        return ref_sz, ref_w, ref_h, scale_x, scale_y
+
+    def _build_digit_texture(self, ch, box_w, avail_h):
+        ref_sz, ref_w, ref_h, top8, use_pil_font = self._get_ref_font_info()
+        _, _, _, scale_x, scale_y = self._compute_pil_scales(box_w, avail_h)
+
+        base_rgba = self.theme["clock_fill"]
+        border_rgba = self.theme["card_border"]
+        key = (
+            ch,
+            self.font_name,
+            round(scale_x, 3),
+            round(scale_y, 3),
+            self.glass_mode,
+            base_rgba,
+            border_rgba,
+        )
         if key in self._tex_cache:
             return self._tex_cache[key]
 
-        pad = max(6, int(min(w, h) * 0.08))
-        mask = Image.new("L", (w + pad * 2, h + pad * 2), 0)
-        draw_m = ImageDraw.Draw(mask)
-        pil_font = ImageFont.truetype(self.font_name, size=int(h * 1.15))
+        if len(self._tex_cache) > 40:
+            self._tex_cache.clear()
 
-        bbox = draw_m.textbbox((0, 0), ch, font=pil_font)
-        gw = max(1, bbox[2] - bbox[0])
-        gh = max(1, bbox[3] - bbox[1])
+        try:
+            pil_font = (
+                ImageFont.truetype(self.font_name, size=ref_sz)
+                if use_pil_font
+                else ImageFont.load_default()
+            )
+        except Exception:
+            pil_font = ImageFont.load_default()
 
-        glyph_img = Image.new("L", (gw + 16, gh + 16), 0)
-        ImageDraw.Draw(glyph_img).text(
-            (8 - bbox[0], 8 - bbox[1]), ch, fill=255, font=pil_font
+        dummy = Image.new("L", (16, 16), 0)
+        d_draw = ImageDraw.Draw(dummy)
+        bb = d_draw.textbbox((0, 0), ch, font=pil_font)
+        gw = max(8, bb[2] - bb[0])
+
+        pad_x = max(6, int(ref_w * 0.06))
+        pad_y = max(8, int(ref_h * 0.09))
+        strip_w = gw + pad_x * 2
+        strip_h = ref_h + pad_y * 2
+
+        strip = Image.new("L", (strip_w, strip_h), 0)
+        ImageDraw.Draw(strip).text(
+            (pad_x - bb[0], pad_y - top8), ch, fill=255, font=pil_font
         )
-        stretched = glyph_img.resize((w, h), Image.Resampling.LANCZOS)
-        mask.paste(stretched, (pad, pad))
 
-        dilated = mask.filter(ImageFilter.MaxFilter(5))
-        edge_mask = Image.new("L", mask.size, 0)
-        m_px = mask.load()
-        d_px = dilated.load()
-        e_px = edge_mask.load()
-        for y in range(mask.height):
-            for x in range(mask.width):
-                diff = d_px[x, y] - m_px[x, y]
-                if diff > 0:
-                    e_px[x, y] = min(255, diff)
+        out_w = max(20, int(strip_w * scale_x))
+        out_h = max(40, int(strip_h * scale_y))
+        mask = strip.resize((out_w, out_h), Image.Resampling.LANCZOS)
 
         out = Image.new("RGBA", mask.size, (0, 0, 0, 0))
-        r_c, g_c, b_c, a_c = [int(c * 255) for c in base_rgba]
-        fill_layer = Image.new(
-            "RGBA", mask.size, (r_c, g_c, b_c, max(25, int(a_c * 0.28)))
-        )
-        out = Image.composite(fill_layer, out, mask)
+        rc, gc, bc, ac = [int(c * 255) for c in base_rgba]
 
-        hl_layer = Image.new("RGBA", mask.size, (255, 255, 255, 70))
-        hl_mask = mask.copy()
-        hl_draw = ImageDraw.Draw(hl_mask)
-        hl_draw.rectangle(
-            [0, int(mask.height * 0.45), mask.width, mask.height], fill=0
-        )
-        out = Image.composite(hl_layer, out, hl_mask)
+        if self.glass_mode:
+            dilated = mask.filter(ImageFilter.MaxFilter(5))
+            edge_mask = Image.new("L", mask.size, 0)
+            m_px = mask.load()
+            d_px = dilated.load()
+            e_px = edge_mask.load()
+            for y in range(mask.height):
+                for x in range(mask.width):
+                    diff = d_px[x, y] - m_px[x, y]
+                    if diff > 0:
+                        e_px[x, y] = min(255, diff)
 
-        br, bg, bb, ba = [int(c * 255) for c in border_rgba]
-        edge_layer = Image.new(
-            "RGBA", mask.size, (br, bg, bb, min(255, max(140, ba)))
-        )
-        out = Image.composite(edge_layer, out, edge_mask)
+            grad = Image.new("RGBA", (1, mask.height))
+            base_a = max(32, int(ac * 0.34))
+            g_pixels = []
+            mh = max(1, mask.height - 1)
+            for y in range(mask.height):
+                k = max(0.0, 1.0 - y / mh)
+                rr = min(255, int(rc + (255 - rc) * 0.35 * k))
+                gg = min(255, int(gc + (255 - gc) * 0.35 * k))
+                bb_p = min(255, int(bc + (255 - bc) * 0.35 * k))
+                aa = min(255, int(base_a + 32 * k))
+                g_pixels.append((rr, gg, bb_p, aa))
+            grad.putdata(g_pixels)
+            fill_layer = grad.resize(mask.size, Image.Resampling.BILINEAR)
+            out = Image.composite(fill_layer, out, mask)
+
+            br, bg, bb_c, ba = [int(c * 255) for c in border_rgba]
+            edge_layer = Image.new(
+                "RGBA", mask.size, (br, bg, bb_c, min(255, max(145, ba)))
+            )
+            out = Image.composite(edge_layer, out, edge_mask)
+        else:
+            solid_layer = Image.new("RGBA", mask.size, (rc, gc, bc, ac))
+            out = Image.composite(solid_layer, out, mask)
 
         tex = Texture.create(size=out.size, colorfmt="rgba")
         tex.blit_buffer(out.tobytes(), colorfmt="rgba", bufferfmt="ubyte")
@@ -785,64 +1160,131 @@ class GlassClockDisplay(FloatLayout):
         self._tex_cache[key] = tex
         return tex
 
-    def update_layout_metrics(self, box_w, vis_h):
-        vis_w = box_w * 0.205
-        self._last_metrics = (box_w, vis_h, vis_w)
+    def _get_clock_metrics(self):
+        box_w = max(dp(100), self.width)
+        date_reserve = dp(48)
+        avail_h = max(dp(100), self.height - date_reserve)
+        return box_w, avail_h
 
-        if self.glass_images:
-            for img in self.glass_images:
-                img.size = (vis_w * 1.12, vis_h * 1.12)
-        else:
+    def _apply_layout(self, dt):
+        if self.width < 40 or self.height < 40:
+            return
+        box_w, avail_h = self._get_clock_metrics()
+        size_key = (round(box_w), round(avail_h))
+
+        if not HAS_PIL or not self.digit_images:
+            vis_d_h = (
+                min(avail_h * 0.86, box_w * 0.96)
+                if self.stretch_digits
+                else min(avail_h * 0.68, box_w * 0.52)
+            )
+            vis_d_w = box_w * 0.175 if self.stretch_digits else vis_d_h * 0.56
             supersample = 1.35
-            cap_ratio = 0.72
-            nat_w_ratio = 0.42 if self.has_tall_font else 0.56
-            base_font = vis_h / cap_ratio
+            base_font = vis_d_h / 0.72
             render_font = base_font * supersample
             sy = 1.0 / supersample
-            sx = (vis_w / (base_font * nat_w_ratio)) / supersample
-
+            sx = (vis_d_w / (base_font * 0.56)) / supersample
             for lbl, sc in zip(self.digit_labels, self.scales):
                 lbl.font_size = render_font
                 lbl.size = (render_font * 0.75, render_font * 1.15)
                 sc.xyz = (sx, sy, 1)
 
-        dot_d = max(dp(8), min(vis_w * 0.16, vis_h * 0.036))
-        gap = vis_h * 0.11
-        self.colon.size = (dot_d * 2.5, gap * 2 + dot_d * 2)
-        self.colon.set_style(dot_d=dot_d, gap=gap)
-
-        if self._last_hhmm:
+        if self._built_box_size != size_key or (
+            self.digit_images and self.digit_images[0].texture is None
+        ):
+            self._built_box_size = size_key
             self._refresh_digits(self._last_hhmm)
-
-    def set_time_str(self, hhmm):
-        self._last_hhmm = hhmm
-        self._refresh_digits(hhmm)
+        else:
+            self._position_all()
 
     def _refresh_digits(self, hhmm):
+        if len(hhmm) < 5 or self.width < 40 or self.height < 40:
+            return
         digits = [hhmm[0], hhmm[1], hhmm[3], hhmm[4]]
-        if self.glass_images and self._last_metrics:
-            _, vis_h, vis_w = self._last_metrics
-            for img, ch in zip(self.glass_images, digits):
-                img.texture = self._build_glass_digit_texture(
-                    ch,
-                    px_w=vis_w * 1.15,
-                    px_h=vis_h,
-                    base_rgba=self.theme["clock_fill"],
-                    border_rgba=self.theme["card_border"],
-                )
+        box_w, avail_h = self._get_clock_metrics()
+        if HAS_PIL and self.digit_images:
+            for img, ch in zip(self.digit_images, digits):
+                img.texture = self._build_digit_texture(ch, box_w, avail_h)
                 img.canvas.ask_update()
         else:
             for lbl, ch in zip(self.digit_labels, digits):
                 lbl.text = ch
+        self._position_all()
 
-    def set_theme(self, theme):
-        self.theme = theme
-        self._tex_cache.clear()
-        for lbl in self.digit_labels:
-            lbl.color = theme["clock_fill"]
-        self.colon.set_style(color=theme["clock_fill"])
-        if self._last_hhmm:
-            self._refresh_digits(self._last_hhmm)
+    def _position_all(self):
+        if self.width < 40 or self.height < 40:
+            return
+        box_w, avail_h = self._get_clock_metrics()
+        cx = self.center_x
+        digits_cy = self.y + (self.height - dp(40)) * 0.48
+
+        if HAS_PIL and self.digit_images:
+            _, ref_w, ref_h, scale_x, scale_y = self._compute_pil_scales(
+                box_w, avail_h
+            )
+            d_w = ref_w * scale_x
+            vis_d_h = ref_h * scale_y
+            sizes = [
+                img.texture.size if img.texture else (d_w, vis_d_h)
+                for img in self.digit_images
+            ]
+            widths = [s[0] for s in sizes]
+            heights = [s[1] for s in sizes]
+        else:
+            vis_d_h = (
+                min(avail_h * 0.86, box_w * 0.96)
+                if self.stretch_digits
+                else min(avail_h * 0.68, box_w * 0.52)
+            )
+            d_w = box_w * 0.175 if self.stretch_digits else vis_d_h * 0.56
+            widths = [d_w] * 4
+            heights = [vis_d_h] * 4
+
+        colon_half = max(dp(11), d_w * 0.19)
+        digit_gap = max(dp(2), d_w * 0.05)
+
+        total_w = sum(widths) + colon_half * 2 + digit_gap * 2
+        safe_w = box_w * 0.94
+        if total_w > safe_w and total_w > 0:
+            fit = safe_w / total_w
+            widths = [w * fit for w in widths]
+            heights = [h * fit for h in heights]
+            colon_half *= fit
+            digit_gap *= fit
+            vis_d_h *= fit
+            d_w *= fit
+
+        c1 = cx - colon_half - widths[1] * 0.5
+        c0 = c1 - widths[1] * 0.5 - digit_gap - widths[0] * 0.5
+        c2 = cx + colon_half + widths[2] * 0.5
+        c3 = c2 + widths[2] * 0.5 + digit_gap + widths[3] * 0.5
+        centers = [c0, c1, c2, c3]
+
+        widgets = self.digit_images if self.digit_images else self.digit_labels
+        for w_item, x_c, w_val, h_val in zip(widgets, centers, widths, heights):
+            if self.digit_images and w_item.texture:
+                w_item.size = (w_val, h_val)
+            w_item.center = (x_c, digits_cy)
+
+        digits_top = digits_cy + vis_d_h * 0.5
+        self.date_lbl.font_size = max(
+            dp(16), min(dp(23), min(box_w, self.height) * 0.050)
+        )
+        self.date_lbl.size = (box_w, dp(30))
+        self.date_lbl.text_size = (box_w, dp(30))
+        self.date_lbl.center_x = cx
+        self.date_lbl.y = min(self.top - dp(34), digits_top + dp(10))
+
+        dot_d = max(dp(8), min(d_w * 0.17, vis_d_h * 0.052))
+        gap = vis_d_h * 0.145
+        colon_cy = digits_cy + vis_d_h * 0.025
+        r = dot_d * 0.5
+        self._dot_top.pos = (cx - r, colon_cy + gap - r)
+        self._dot_top.size = (dot_d, dot_d)
+        self._dot_bot.pos = (cx - r, colon_cy - gap - r)
+        self._dot_bot.size = (dot_d, dot_d)
+        self._update_colon_color()
+        self.canvas.ask_update()
 
 
 class WeatherIcon(Widget):
@@ -866,11 +1308,7 @@ class WeatherIcon(Widget):
             y1 = cy + math.sin(ang) * (r * 1.32)
             x2 = cx + math.cos(ang) * (r * 1.65)
             y2 = cy + math.sin(ang) * (r * 1.65)
-            Line(
-                points=[x1, y1, x2, y2],
-                width=max(1.2, r * 0.14),
-                cap="round",
-            )
+            Line(points=[x1, y1, x2, y2], width=max(1.2, r * 0.14), cap="round")
 
     def _draw_moon(self, cx, cy, r):
         Color(0.95, 0.90, 0.65, 1)
@@ -915,10 +1353,8 @@ class WeatherIcon(Widget):
                 for dx in (-0.22, 0.0, 0.22):
                     Line(
                         points=[
-                            cx + s * dx,
-                            cy - s * 0.14,
-                            cx + s * (dx - 0.06),
-                            cy - s * 0.34,
+                            cx + s * dx, cy - s * 0.14,
+                            cx + s * (dx - 0.06), cy - s * 0.34,
                         ],
                         width=max(1.4, s * 0.045),
                         cap="round",
@@ -937,14 +1373,10 @@ class WeatherIcon(Widget):
                 Color(1.0, 0.82, 0.18, 1)
                 Line(
                     points=[
-                        cx + s * 0.04,
-                        cy - s * 0.05,
-                        cx - s * 0.08,
-                        cy - s * 0.22,
-                        cx + s * 0.05,
-                        cy - s * 0.22,
-                        cx - s * 0.06,
-                        cy - s * 0.40,
+                        cx + s * 0.04, cy - s * 0.05,
+                        cx - s * 0.08, cy - s * 0.22,
+                        cx + s * 0.05, cy - s * 0.22,
+                        cx - s * 0.06, cy - s * 0.40,
                     ],
                     width=max(1.5, s * 0.05),
                     cap="round",
@@ -952,15 +1384,198 @@ class WeatherIcon(Widget):
                 )
 
 
+class AlarmRingingModal(ModalView):
+    def __init__(self, app_ref, time_text, **kwargs):
+        super().__init__(**kwargs)
+        self.app_ref = app_ref
+        self.auto_dismiss = False
+        self.size_hint = (0.88, 0.46)
+        self.background_color = (0, 0, 0, 0.75)
+        self.background = ""
+
+        root = BoxLayout(orientation="vertical", padding=dp(20), spacing=dp(14))
+        with root.canvas.before:
+            Color(0.08, 0.10, 0.16, 0.96)
+            self._bg = RoundedRectangle(pos=root.pos, size=root.size, radius=[dp(26)])
+            Color(1.0, 0.35, 0.30, 0.65)
+            self._bd = Line(
+                rounded_rectangle=(root.x, root.y, root.width, root.height, dp(26)),
+                width=dp(1.5),
+            )
+
+        def _upd(inst, *args):
+            self._bg.pos = inst.pos
+            self._bg.size = inst.size
+            self._bd.rounded_rectangle = (
+                inst.x, inst.y, inst.width, inst.height, dp(26)
+            )
+
+        root.bind(pos=_upd, size=_upd)
+
+        root.add_widget(
+            Label(
+                text="Будильник",
+                font_name=get_font(bold=True),
+                font_size=sp(18),
+                size_hint_y=None,
+                height=dp(26),
+                color=(1, 0.85, 0.82, 0.95),
+            )
+        )
+        root.add_widget(
+            Label(
+                text=time_text,
+                font_name=get_font(bold=True),
+                font_size=sp(52),
+                color=(1, 1, 1, 1),
+            )
+        )
+
+        btns = BoxLayout(size_hint_y=None, height=dp(52), spacing=dp(10))
+        snooze_btn = PillButton(
+            text="Отложить 5 м",
+            bg_rgba=(1, 1, 1, 0.16),
+            radius=18,
+            font_size=sp(15),
+            on_release=lambda *_: self._on_snooze(),
+        )
+        stop_btn = PillButton(
+            text="Выключить",
+            bg_rgba=(0.92, 0.24, 0.22, 0.92),
+            radius=18,
+            font_size=sp(15),
+            on_release=lambda *_: self._on_stop(),
+        )
+        btns.add_widget(snooze_btn)
+        btns.add_widget(stop_btn)
+        root.add_widget(btns)
+        self.add_widget(root)
+
+    def _on_stop(self):
+        self.app_ref.stop_alarm_ringing(snooze=False)
+        self.dismiss()
+
+    def _on_snooze(self):
+        self.app_ref.stop_alarm_ringing(snooze=True)
+        self.dismiss()
+
+
+class FontPickerModal(ModalView):
+    def __init__(self, app_ref, on_picked=None, **kwargs):
+        super().__init__(**kwargs)
+        self.app_ref = app_ref
+        self.on_picked = on_picked
+        self.size_hint = (0.94, 0.88)
+        self.background_color = (0, 0, 0, 0.70)
+        self.background = ""
+
+        root = BoxLayout(orientation="vertical", padding=dp(16), spacing=dp(10))
+        with root.canvas.before:
+            Color(0.07, 0.09, 0.15, 0.97)
+            self._bg = RoundedRectangle(pos=root.pos, size=root.size, radius=[dp(24)])
+            Color(1, 1, 1, 0.22)
+            self._bd = Line(
+                rounded_rectangle=(root.x, root.y, root.width, root.height, dp(24)),
+                width=dp(1.1),
+            )
+
+        def _upd(inst, *args):
+            self._bg.pos = inst.pos
+            self._bg.size = inst.size
+            self._bd.rounded_rectangle = (
+                inst.x, inst.y, inst.width, inst.height, dp(24)
+            )
+
+        root.bind(pos=_upd, size=_upd)
+
+        header = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(8))
+        title_lbl = Label(
+            text=f"Выбор шрифта ({len(app_ref.digit_fonts)} шт.)",
+            font_name=get_font(bold=True),
+            font_size=sp(16),
+            halign="left",
+            valign="middle",
+            color=(1, 1, 1, 1),
+        )
+        title_lbl.bind(size=title_lbl.setter("text_size"))
+        header.add_widget(title_lbl)
+        header.add_widget(
+            PillButton(
+                text="Закрыть",
+                size_hint=(None, 1),
+                width=dp(86),
+                bg_rgba=(0.25, 0.55, 1.0, 0.85),
+                radius=14,
+                font_size=sp(13),
+                on_release=lambda *_: self.dismiss(),
+            )
+        )
+        root.add_widget(header)
+
+        self.filter_input = TextInput(
+            hint_text="Фильтр по названию шрифта...",
+            multiline=False,
+            size_hint_y=None,
+            height=dp(42),
+            font_size=sp(14),
+            padding=[dp(10), dp(10), dp(10), dp(8)],
+            background_normal="",
+            background_color=(1, 1, 1, 0.12),
+            foreground_color=(1, 1, 1, 1),
+            hint_text_color=(0.75, 0.8, 0.9, 0.6),
+            cursor_color=(0.35, 0.72, 1.0, 1),
+        )
+        self.filter_input.bind(text=lambda inst, val: self._render_list(val))
+        root.add_widget(self.filter_input)
+
+        scroll = ScrollView()
+        self.list_box = BoxLayout(
+            orientation="vertical", size_hint_y=None, spacing=dp(7)
+        )
+        self.list_box.bind(minimum_height=self.list_box.setter("height"))
+        scroll.add_widget(self.list_box)
+        root.add_widget(scroll)
+
+        self.add_widget(root)
+        self._render_list("")
+
+    def _render_list(self, query):
+        self.list_box.clear_widgets()
+        q = query.strip().lower()
+        cur_idx = self.app_ref.digit_font_idx
+        for idx, path in enumerate(self.app_ref.digit_fonts):
+            name = clean_display_name(path)
+            if q and q not in name.lower():
+                continue
+            is_cur = idx == cur_idx
+            btn = PillButton(
+                text=f"✓  {name}" if is_cur else name,
+                size_hint_y=None,
+                height=dp(44),
+                bg_rgba=(0.25, 0.55, 1.0, 0.55) if is_cur else (1, 1, 1, 0.11),
+                radius=13,
+                font_size=sp(14),
+                halign="left",
+                on_release=lambda inst, i=idx: self._pick(i),
+            )
+            self.list_box.add_widget(btn)
+
+    def _pick(self, idx):
+        self.app_ref.select_digits_font(idx)
+        if callable(self.on_picked):
+            self.on_picked()
+        self.dismiss()
+
+
 class CitySearchModal(ModalView):
     def __init__(self, app_ref, **kwargs):
         super().__init__(**kwargs)
         self.app_ref = app_ref
-        self.size_hint = (0.94, 0.90)
+        self.size_hint = (0.94, 0.92)
         self.background_color = (0, 0, 0, 0.65)
         self.background = ""
 
-        root = BoxLayout(orientation="vertical", padding=dp(16), spacing=dp(10))
+        root = BoxLayout(orientation="vertical", padding=dp(15), spacing=dp(9))
         with root.canvas.before:
             Color(0.07, 0.09, 0.15, 0.96)
             self._bg_rect = RoundedRectangle(
@@ -969,11 +1584,7 @@ class CitySearchModal(ModalView):
             Color(1, 1, 1, 0.22)
             self._bg_border = Line(
                 rounded_rectangle=(
-                    root.x,
-                    root.y,
-                    root.width,
-                    root.height,
-                    dp(24),
+                    root.x, root.y, root.width, root.height, dp(24)
                 ),
                 width=dp(1.1),
             )
@@ -982,18 +1593,14 @@ class CitySearchModal(ModalView):
             self._bg_rect.pos = inst.pos
             self._bg_rect.size = inst.size
             self._bg_border.rounded_rectangle = (
-                inst.x,
-                inst.y,
-                inst.width,
-                inst.height,
-                dp(24),
+                inst.x, inst.y, inst.width, inst.height, dp(24)
             )
 
         root.bind(pos=_update_modal_bg, size=_update_modal_bg)
 
-        header = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(8))
+        header = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(8))
         title_lbl = Label(
-            text="Настройки, город и будильник",
+            text="Настройки, шрифты и будильник",
             font_name=get_font(bold=True),
             font_size=sp(15),
             halign="left",
@@ -1004,23 +1611,31 @@ class CitySearchModal(ModalView):
         )
         title_lbl.bind(size=title_lbl.setter("text_size"))
         header.add_widget(title_lbl)
-
-        close_btn = PillButton(
-            text="Готово",
-            size_hint=(None, 1),
-            width=dp(80),
-            bg_rgba=(0.25, 0.55, 1.0, 0.85),
-            radius=14,
-            font_size=sp(14),
-            on_release=lambda *_: self.dismiss(),
+        header.add_widget(
+            PillButton(
+                text="Готово",
+                size_hint=(None, 1),
+                width=dp(78),
+                bg_rgba=(0.25, 0.55, 1.0, 0.85),
+                radius=14,
+                font_size=sp(14),
+                on_release=lambda *_: self.dismiss(),
+            )
         )
-        header.add_widget(close_btn)
         root.add_widget(header)
 
+        # Единый ScrollView, чтобы все настройки удобно скроллились даже в горизонтальном режиме
+        outer_scroll = ScrollView()
+        content_col = BoxLayout(
+            orientation="vertical", size_hint_y=None, spacing=dp(9)
+        )
+        content_col.bind(minimum_height=content_col.setter("height"))
+
+        # --- Блок встроенного будильника и выбора мелодии ---
         alarm_box = BoxLayout(
             orientation="vertical",
             size_hint_y=None,
-            height=dp(106),
+            height=dp(128),
             padding=[dp(10), dp(8)],
             spacing=dp(6),
         )
@@ -1034,95 +1649,132 @@ class CitySearchModal(ModalView):
             size=lambda inst, *_: setattr(self._alarm_bg, "size", inst.size),
         )
 
-        alarm_top = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(6))
-        alarm_title = Label(
-            text="Будильник:",
-            font_name=get_font(bold=True),
-            size_hint_x=None,
-            width=dp(76),
-            font_size=sp(12),
-            halign="left",
-            valign="middle",
-            color=(0.9, 0.95, 1, 0.95),
-        )
-        alarm_title.bind(size=alarm_title.setter("text_size"))
-
+        alarm_top = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(5))
         self.alarm_hour_btn = PillButton(
-            text=f"{app_ref.alarm_hour:02d}",
+            text=f"{app_ref.alarm_hour:02d}ч",
             size_hint_x=None,
-            width=dp(48),
+            width=dp(50),
             bg_rgba=(1, 1, 1, 0.16),
             radius=12,
             font_size=sp(14),
             on_release=self._step_alarm_hour,
         )
-        colon_lbl = Label(
-            text=":",
-            size_hint_x=None,
-            width=dp(10),
-            font_size=sp(15),
-            color=(1, 1, 1, 0.9),
-        )
         self.alarm_min_btn = PillButton(
-            text=f"{app_ref.alarm_minute:02d}",
+            text=f"{app_ref.alarm_minute:02d}м",
             size_hint_x=None,
-            width=dp(48),
+            width=dp(52),
             bg_rgba=(1, 1, 1, 0.16),
             radius=12,
             font_size=sp(14),
-            on_release=self._step_alarm_minute,
+            on_release=self._step_alarm_min5,
         )
-        set_alarm_btn = PillButton(
-            text="Задать",
-            bg_rgba=(0.20, 0.68, 0.45, 0.85),
-            radius=12,
-            font_size=sp(12),
-            shorten=True,
-            shorten_from="right",
-            on_release=self._trigger_set_alarm,
-        )
-        alarm_top.add_widget(alarm_title)
-        alarm_top.add_widget(self.alarm_hour_btn)
-        alarm_top.add_widget(colon_lbl)
-        alarm_top.add_widget(self.alarm_min_btn)
-        alarm_top.add_widget(set_alarm_btn)
-
-        alarm_bottom = BoxLayout(size_hint_y=None, height=dp(32), spacing=dp(8))
-        open_alarms_btn = PillButton(
-            text="Список",
+        self.alarm_min1_btn = PillButton(
+            text="+1м",
             size_hint_x=None,
-            width=dp(74),
-            bg_rgba=(1, 1, 1, 0.16),
+            width=dp(44),
+            bg_rgba=(1, 1, 1, 0.14),
+            radius=12,
+            font_size=sp(13),
+            on_release=self._step_alarm_min1,
+        )
+        self.alarm_toggle_btn = PillButton(
+            text="ВКЛ" if app_ref.alarm_enabled else "ВЫКЛ",
+            bg_rgba=(
+                (0.18, 0.72, 0.45, 0.88)
+                if app_ref.alarm_enabled
+                else (1, 1, 1, 0.14)
+            ),
+            radius=12,
+            font_size=sp(13),
+            on_release=self._toggle_alarm,
+        )
+        alarm_top.add_widget(self.alarm_hour_btn)
+        alarm_top.add_widget(self.alarm_min_btn)
+        alarm_top.add_widget(self.alarm_min1_btn)
+        alarm_top.add_widget(self.alarm_toggle_btn)
+
+        # Строка выбора мелодии из sounds/ или Системная
+        self.sound_btn = PillButton(
+            text=self._sound_btn_text(),
+            size_hint_y=None,
+            height=dp(32),
+            bg_rgba=(1, 1, 1, 0.14),
             radius=12,
             font_size=sp(12),
-            on_release=self._trigger_open_alarms,
-        )
-        self.alarm_status_lbl = Label(
-            text=(
-                f"Сохранено: {app_ref.alarm_hour:02d}:{app_ref.alarm_minute:02d}  •  "
-                f"Шрифтов: {len(app_ref.digit_fonts)}"
-            ),
-            font_size=sp(11),
-            halign="left",
-            valign="middle",
             shorten=True,
             shorten_from="right",
-            color=(0.75, 0.88, 1, 0.8),
+            on_release=self._cycle_sound,
         )
-        self.alarm_status_lbl.bind(size=self.alarm_status_lbl.setter("text_size"))
-        alarm_bottom.add_widget(open_alarms_btn)
-        alarm_bottom.add_widget(self.alarm_status_lbl)
 
+        alarm_bottom = BoxLayout(size_hint_y=None, height=dp(32), spacing=dp(6))
+        alarm_bottom.add_widget(
+            PillButton(
+                text="Тест звука и вибро",
+                bg_rgba=(1, 1, 1, 0.14),
+                radius=12,
+                font_size=sp(12),
+                on_release=lambda *_: self._test_alarm(),
+            )
+        )
+        alarm_bottom.add_widget(
+            PillButton(
+                text="Часы телефона",
+                size_hint_x=None,
+                width=dp(116),
+                bg_rgba=(1, 1, 1, 0.14),
+                radius=12,
+                font_size=sp(12),
+                on_release=lambda *_: open_android_clock_app(),
+            )
+        )
         alarm_box.add_widget(alarm_top)
+        alarm_box.add_widget(self.sound_btn)
         alarm_box.add_widget(alarm_bottom)
-        root.add_widget(alarm_box)
+        content_col.add_widget(alarm_box)
 
-        search_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        # --- Шрифты и вид цифр ---
+        font_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
+        self.stretch_btn = PillButton(
+            text=(
+                "Вид: Вытянутый"
+                if app_ref.stretch_digits
+                else "Вид: Стандарт"
+            ),
+            bg_rgba=(1, 1, 1, 0.14),
+            radius=13,
+            font_size=sp(12),
+            on_release=self._toggle_stretch,
+        )
+        self.glass_btn = PillButton(
+            text="Стекло" if app_ref.glass_mode else "Сплошной",
+            size_hint_x=None,
+            width=dp(86),
+            bg_rgba=(1, 1, 1, 0.14),
+            radius=13,
+            font_size=sp(12),
+            on_release=self._toggle_glass,
+        )
+        self.font_pick_btn = PillButton(
+            text=self._font_btn_text(),
+            bg_rgba=(0.25, 0.55, 1.0, 0.45),
+            radius=13,
+            font_size=sp(12),
+            shorten=True,
+            shorten_from="right",
+            on_release=self._open_font_picker,
+        )
+        font_row.add_widget(self.stretch_btn)
+        font_row.add_widget(self.glass_btn)
+        font_row.add_widget(self.font_pick_btn)
+        content_col.add_widget(font_row)
+
+        # --- Поиск города ---
+        search_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
         self.city_input = TextInput(
             hint_text="Город (Москва, Витебск...)",
             multiline=False,
             font_size=sp(14),
-            padding=[dp(10), dp(11), dp(10), dp(10)],
+            padding=[dp(10), dp(10), dp(10), dp(8)],
             background_normal="",
             background_color=(1, 1, 1, 0.12),
             foreground_color=(1, 1, 1, 1),
@@ -1130,70 +1782,70 @@ class CitySearchModal(ModalView):
             cursor_color=(0.35, 0.72, 1.0, 1),
         )
         self.city_input.bind(on_text_validate=self.on_search)
-        search_btn = PillButton(
-            text="Найти",
-            size_hint=(None, 1),
-            width=dp(78),
-            bg_rgba=(1, 1, 1, 0.18),
-            radius=14,
-            font_size=sp(14),
-            on_release=self.on_search,
-        )
         search_row.add_widget(self.city_input)
-        search_row.add_widget(search_btn)
-        root.add_widget(search_row)
+        search_row.add_widget(
+            PillButton(
+                text="Найти",
+                size_hint=(None, 1),
+                width=dp(74),
+                bg_rgba=(1, 1, 1, 0.18),
+                radius=14,
+                font_size=sp(14),
+                on_release=self.on_search,
+            )
+        )
+        content_col.add_widget(search_row)
 
         self.status_lbl = Label(
             text=f"Город: {app_ref.city_name}",
             size_hint_y=None,
-            height=dp(24),
+            height=dp(22),
             font_size=sp(12),
             color=(0.75, 0.85, 1, 0.8),
         )
-        root.add_widget(self.status_lbl)
+        content_col.add_widget(self.status_lbl)
 
-        scroll = ScrollView()
         self.results_box = BoxLayout(
-            orientation="vertical", size_hint_y=None, spacing=dp(8)
+            orientation="vertical", size_hint_y=None, spacing=dp(6)
         )
         self.results_box.bind(minimum_height=self.results_box.setter("height"))
-        scroll.add_widget(self.results_box)
-        root.add_widget(scroll)
+        content_col.add_widget(self.results_box)
 
-        toggles = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
+        # --- Нижние переключатели ---
+        toggles = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
         self.unit_btn = PillButton(
             text=f"°{app_ref.temp_unit}",
             size_hint=(None, 1),
-            width=dp(50),
+            width=dp(48),
             bg_rgba=(1, 1, 1, 0.14),
-            radius=14,
+            radius=13,
             font_size=sp(13),
             on_release=self.toggle_unit,
         )
         self.theme_btn = PillButton(
-            text=f"Стиль: {app_ref.current_theme['name']}",
+            text=f"Тема: {app_ref.current_theme['name']}",
             bg_rgba=(1, 1, 1, 0.14),
-            radius=14,
+            radius=13,
             font_size=sp(12),
             shorten=True,
             shorten_from="right",
             on_release=self.cycle_theme,
         )
         self.refresh_btn = PillButton(
-            text="Обновить",
+            text="Погода",
             size_hint=(None, 1),
-            width=dp(82),
+            width=dp(74),
             bg_rgba=(1, 1, 1, 0.14),
-            radius=14,
+            radius=13,
             font_size=sp(12),
             on_release=self.refresh_now,
         )
         toggles.add_widget(self.unit_btn)
         toggles.add_widget(self.theme_btn)
         toggles.add_widget(self.refresh_btn)
-        root.add_widget(toggles)
+        content_col.add_widget(toggles)
 
-        rotate_row = BoxLayout(size_hint_y=None, height=dp(40))
+        rotate_row = BoxLayout(size_hint_y=None, height=dp(36))
         self.rotate_theme_btn = PillButton(
             text=(
                 "Смена темы при повороте: ВКЛ"
@@ -1201,50 +1853,85 @@ class CitySearchModal(ModalView):
                 else "Смена темы при повороте: ВЫКЛ"
             ),
             bg_rgba=(1, 1, 1, 0.14),
-            radius=14,
+            radius=13,
             font_size=sp(12),
             on_release=self.toggle_rotate_theme,
         )
         rotate_row.add_widget(self.rotate_theme_btn)
-        root.add_widget(rotate_row)
+        content_col.add_widget(rotate_row)
 
+        outer_scroll.add_widget(content_col)
+        root.add_widget(outer_scroll)
         self.add_widget(root)
+
+    def _sound_btn_text(self):
+        cur = self.app_ref.get_selected_sound()
+        cnt = max(0, len(self.app_ref.alarm_sounds) - 1)
+        return f"Мелодия ({cnt} своих): {sound_display_name(cur)}"
+
+    def _cycle_sound(self, *args):
+        self.app_ref.next_alarm_sound()
+        self.sound_btn.text = self._sound_btn_text()
+
+    def _font_btn_text(self):
+        cnt = len(self.app_ref.digit_fonts)
+        cur_name = clean_display_name(
+            self.app_ref.digit_fonts[self.app_ref.digit_font_idx]
+        )
+        return f"Шрифт ({cnt}): {cur_name}"
+
+    def _open_font_picker(self, *args):
+        FontPickerModal(
+            self.app_ref,
+            on_picked=lambda: setattr(
+                self.font_pick_btn, "text", self._font_btn_text()
+            ),
+        ).open()
+
+    def _toggle_stretch(self, *args):
+        self.app_ref.toggle_stretch_digits()
+        self.stretch_btn.text = (
+            "Вид: Вытянутый"
+            if self.app_ref.stretch_digits
+            else "Вид: Стандарт"
+        )
+
+    def _toggle_glass(self, *args):
+        self.app_ref.toggle_glass_mode()
+        self.glass_btn.text = (
+            "Стекло" if self.app_ref.glass_mode else "Сплошной"
+        )
 
     def _step_alarm_hour(self, *args):
         self.app_ref.set_alarm_time(
             (self.app_ref.alarm_hour + 1) % 24, self.app_ref.alarm_minute
         )
-        self.alarm_hour_btn.text = f"{self.app_ref.alarm_hour:02d}"
-        self.alarm_status_lbl.text = (
-            f"Выбрано время: {self.app_ref.alarm_hour:02d}:{self.app_ref.alarm_minute:02d}"
-        )
+        self.alarm_hour_btn.text = f"{self.app_ref.alarm_hour:02d}ч"
 
-    def _step_alarm_minute(self, *args):
+    def _step_alarm_min5(self, *args):
         self.app_ref.set_alarm_time(
             self.app_ref.alarm_hour, (self.app_ref.alarm_minute + 5) % 60
         )
-        self.alarm_min_btn.text = f"{self.app_ref.alarm_minute:02d}"
-        self.alarm_status_lbl.text = (
-            f"Выбрано время: {self.app_ref.alarm_hour:02d}:{self.app_ref.alarm_minute:02d}"
-        )
+        self.alarm_min_btn.text = f"{self.app_ref.alarm_minute:02d}м"
 
-    def _trigger_set_alarm(self, *args):
-        self.app_ref.save_config()
-        _, msg = open_android_alarm(
-            self.app_ref.alarm_hour,
-            self.app_ref.alarm_minute,
-            label="StandBy Clock",
-            open_list_only=False,
+    def _step_alarm_min1(self, *args):
+        self.app_ref.set_alarm_time(
+            self.app_ref.alarm_hour, (self.app_ref.alarm_minute + 1) % 60
         )
-        self.alarm_status_lbl.text = msg
+        self.alarm_min_btn.text = f"{self.app_ref.alarm_minute:02d}м"
 
-    def _trigger_open_alarms(self, *args):
-        _, msg = open_android_alarm(
-            self.app_ref.alarm_hour,
-            self.app_ref.alarm_minute,
-            open_list_only=True,
+    def _toggle_alarm(self, *args):
+        self.app_ref.toggle_alarm_enabled()
+        on = self.app_ref.alarm_enabled
+        self.alarm_toggle_btn.text = "ВКЛ" if on else "ВЫКЛ"
+        self.alarm_toggle_btn.bg_rgba = (
+            (0.18, 0.72, 0.45, 0.88) if on else (1, 1, 1, 0.14)
         )
-        self.alarm_status_lbl.text = msg
+        self.alarm_toggle_btn._redraw()
+
+    def _test_alarm(self):
+        self.dismiss()
+        self.app_ref.start_alarm_ringing(is_test=True)
 
     def refresh_now(self, *args):
         self.app_ref.fetch_weather()
@@ -1256,7 +1943,7 @@ class CitySearchModal(ModalView):
 
     def cycle_theme(self, *args):
         self.app_ref.next_theme()
-        self.theme_btn.text = f"Стиль: {self.app_ref.current_theme['name']}"
+        self.theme_btn.text = f"Тема: {self.app_ref.current_theme['name']}"
 
     def toggle_rotate_theme(self, *args):
         self.app_ref.toggle_auto_theme_on_rotate()
@@ -1305,9 +1992,9 @@ class CitySearchModal(ModalView):
             btn = PillButton(
                 text=f"{name}  ({subtitle})" if subtitle else name,
                 size_hint_y=None,
-                height=dp(46),
+                height=dp(44),
                 bg_rgba=(1, 1, 1, 0.12),
-                radius=14,
+                radius=13,
                 font_size=sp(14),
                 on_release=lambda inst, c=item: self.select_city(c),
             )
@@ -1343,8 +2030,12 @@ class StandByClockApp(App):
             self.temp_unit = cfg.get("temp_unit", "C")
             self.auto_theme_on_rotate = cfg.get("auto_theme_on_rotate", False)
             saved_font = cfg.get("digits_font")
+            self.stretch_digits = cfg.get("stretch_digits", True)
+            self.glass_mode = cfg.get("glass_mode", True)
             self.alarm_hour = int(cfg.get("alarm_hour", 7)) % 24
             self.alarm_minute = int(cfg.get("alarm_minute", 0)) % 60
+            self.alarm_enabled = bool(cfg.get("alarm_enabled", False))
+            saved_sound = cfg.get("alarm_sound", SYSTEM_SOUND_ID)
         else:
             self.city_name = "Москва"
             self.lat = 55.7558
@@ -1353,14 +2044,29 @@ class StandByClockApp(App):
             self.temp_unit = "C"
             self.auto_theme_on_rotate = False
             saved_font = None
+            self.stretch_digits = True
+            self.glass_mode = True
             self.alarm_hour = 7
             self.alarm_minute = 0
+            self.alarm_enabled = False
+            saved_sound = SYSTEM_SOUND_ID
 
         self.current_theme = THEMES[self.theme_idx]
         self.weather_data = None
         self.shift_step = 0
         self._bg_textures = {}
         self._last_landscape = None
+
+        self.alarm_audio = AlarmAudioController(self.user_data_dir)
+        self._alarm_ringing = False
+        self._last_alarm_minute = ""
+        self._snooze_target = None
+
+        self.alarm_sounds = discover_alarm_sounds()
+        if saved_sound in self.alarm_sounds:
+            self.alarm_sound_idx = self.alarm_sounds.index(saved_sound)
+        else:
+            self.alarm_sound_idx = 0
 
         self.digit_fonts = self._get_available_digit_fonts()
         if saved_font in self.digit_fonts:
@@ -1376,42 +2082,16 @@ class StandByClockApp(App):
         )
         self.root_float.add_widget(self.main_box)
 
-        # --- Верх / левая зона: Дата над часами ---
-        self.clock_box = BoxLayout(orientation="vertical", spacing=dp(4))
-        self.top_spacer = Widget(size_hint_y=None, height=dp(24))
-
-        self.date_lbl = Label(
-            text="",
-            font_name=get_font(bold=True),
-            font_size=sp(19),
-            size_hint_y=None,
-            height=dp(30),
-            color=self.current_theme["text"],
-        )
-
-        digits_font, has_tall_font = get_digits_font()
-        initial_digit_font = (
-            self.digit_fonts[self.digit_font_idx]
-            if self.digit_fonts
-            else digits_font
-        )
+        initial_digit_font = self.digit_fonts[self.digit_font_idx]
         self.clock_display = GlassClockDisplay(
             font_name=initial_digit_font,
-            has_tall_font=has_tall_font,
             theme=self.current_theme,
-            glass_mode=True,
+            stretch_digits=self.stretch_digits,
+            glass_mode=self.glass_mode,
             on_digits_tap=self.next_digits_font,
-            size_hint_y=None,
-            height=dp(300),
+            size_hint=(1, 1),
         )
-        self.bottom_spacer = Widget()
 
-        self.clock_box.add_widget(self.top_spacer)
-        self.clock_box.add_widget(self.date_lbl)
-        self.clock_box.add_widget(self.clock_display)
-        self.clock_box.add_widget(self.bottom_spacer)
-
-        # --- Виджет погоды ---
         self.weather_card = GlassCard(
             theme=self.current_theme,
             orientation="vertical",
@@ -1532,57 +2212,108 @@ class StandByClockApp(App):
         w_body.add_widget(self.hourly_box)
         self.weather_card.add_widget(w_body)
 
-        self.main_box.add_widget(self.clock_box)
+        self.main_box.add_widget(self.clock_display)
         self.main_box.add_widget(self.weather_card)
 
+        # Нажатие на верхнюю пилюлю 07:00 теперь сразу открывает настройки будильника и приложения
         self.alarm_badge = AlarmBadge(
             theme=self.current_theme,
             hour=self.alarm_hour,
             minute=self.alarm_minute,
-            on_tap=self.open_system_alarm_screen,
+            enabled=self.alarm_enabled,
+            on_tap=self.open_settings,
             pos_hint={"right": 0.96, "top": 0.96},
         )
         self.root_float.add_widget(self.alarm_badge)
 
-        self.clock_box.bind(on_touch_down=self._on_clock_tap)
+        self.clock_display.bind(on_touch_down=self._on_clock_tap)
 
         Window.bind(size=self._on_resize)
         self._on_resize(Window, Window.size)
 
+        self._colon_state = True
         self._update_clock(0)
         Clock.schedule_interval(self._update_clock, 1)
+        Clock.schedule_interval(self._blink_colon, 0.5)
         Clock.schedule_interval(lambda dt: self.fetch_weather(), 900)
         Clock.schedule_interval(self._oled_shift, 60)
         self.fetch_weather()
 
         return self.root_float
 
-    def open_system_alarm_screen(self):
-        try:
-            ok, _ = open_android_alarm(
-                self.alarm_hour,
-                self.alarm_minute,
-                label="StandBy Clock",
-                open_list_only=True,
-            )
-            if not ok:
-                self.open_settings()
-        except Exception:
-            self.open_settings()
+    def _blink_colon(self, dt):
+        self._colon_state = not self._colon_state
+        self.clock_display.set_colon_visible(self._colon_state)
+
+    def get_selected_sound(self):
+        if not self.alarm_sounds:
+            return SYSTEM_SOUND_ID
+        return self.alarm_sounds[self.alarm_sound_idx % len(self.alarm_sounds)]
+
+    def next_alarm_sound(self):
+        self.alarm_sounds = discover_alarm_sounds()
+        self.alarm_sound_idx = (self.alarm_sound_idx + 1) % len(self.alarm_sounds)
+        self.save_config()
 
     def set_alarm_time(self, hour, minute):
         self.alarm_hour = int(hour) % 24
         self.alarm_minute = int(minute) % 60
+        self._last_alarm_minute = ""
+        self._snooze_target = None
         if hasattr(self, "alarm_badge"):
-            self.alarm_badge.set_time(self.alarm_hour, self.alarm_minute)
+            self.alarm_badge.set_state(
+                self.alarm_hour, self.alarm_minute, self.alarm_enabled
+            )
+        self.save_config()
+
+    def toggle_alarm_enabled(self):
+        self.alarm_enabled = not self.alarm_enabled
+        self._last_alarm_minute = ""
+        self._snooze_target = None
+        self.alarm_badge.set_state(
+            self.alarm_hour, self.alarm_minute, self.alarm_enabled
+        )
+        self.save_config()
+
+    def start_alarm_ringing(self, is_test=False):
+        if self._alarm_ringing:
+            return
+        self._alarm_ringing = True
+        self.alarm_audio.start(self.get_selected_sound())
+        t_str = (
+            datetime.now().strftime("%H:%M")
+            if is_test
+            else f"{self.alarm_hour:02d}:{self.alarm_minute:02d}"
+        )
+        AlarmRingingModal(self, t_str).open()
+
+    def stop_alarm_ringing(self, snooze=False):
+        self.alarm_audio.stop()
+        self._alarm_ringing = False
+        if snooze:
+            target = datetime.now() + timedelta(minutes=5)
+            self._snooze_target = target.strftime("%Y-%m-%d %H:%M")
+        else:
+            self._snooze_target = None
+
+    def select_digits_font(self, idx):
+        if not self.digit_fonts:
+            return
+        self.digit_font_idx = idx % len(self.digit_fonts)
+        self.clock_display.set_font_file(self.digit_fonts[self.digit_font_idx])
         self.save_config()
 
     def next_digits_font(self):
-        if not self.digit_fonts:
-            return
-        self.digit_font_idx = (self.digit_font_idx + 1) % len(self.digit_fonts)
-        new_font = self.digit_fonts[self.digit_font_idx]
-        self.clock_display.set_font_file(new_font, has_tall_font=True)
+        self.select_digits_font(self.digit_font_idx + 1)
+
+    def toggle_stretch_digits(self):
+        self.stretch_digits = not self.stretch_digits
+        self.clock_display.set_stretch_mode(self.stretch_digits)
+        self.save_config()
+
+    def toggle_glass_mode(self):
+        self.glass_mode = not self.glass_mode
+        self.clock_display.set_glass_mode(self.glass_mode)
         self.save_config()
 
     def _on_clock_tap(self, inst, touch):
@@ -1600,6 +2331,9 @@ class StandByClockApp(App):
 
     def on_resume(self):
         self._apply_android_fullscreen()
+
+    def on_stop(self):
+        self.alarm_audio.stop()
 
     def _apply_android_fullscreen(self):
         if platform != "android":
@@ -1666,49 +2400,22 @@ class StandByClockApp(App):
 
         if landscape:
             self.main_box.orientation = "horizontal"
-            self.clock_box.size_hint = (0.52, 1)
+            self.clock_display.size_hint = (0.52, 1)
             self.weather_card.size_hint = (0.48, 1)
-            self.top_spacer.size_hint_y = 1
-            self.bottom_spacer.size_hint_y = 1
             self.alarm_badge.pos_hint = {"right": 0.51, "top": 0.96}
-
-            box_w = (width - dp(34)) * 0.50
-            vis_h = min(height * 0.56, box_w * 1.15)
-            self.clock_display.height = vis_h * 1.08
-            self.clock_display.update_layout_metrics(box_w, vis_h)
-            self.date_lbl.font_size = max(dp(16), height * 0.036)
         else:
             self.main_box.orientation = "vertical"
-            self.clock_box.size_hint = (1, 1)
+            self.clock_display.size_hint = (1, 1)
             self.weather_card.size_hint = (1, None)
             self.weather_card.height = dp(138)
             self.alarm_badge.pos_hint = {"right": 0.96, "top": 0.96}
 
-            self.top_spacer.size_hint_y = None
-            self.top_spacer.height = max(dp(36), height * 0.055)
-            self.bottom_spacer.size_hint_y = 1
-
-            box_w = width - dp(24)
-            avail_h = height - self.weather_card.height - dp(110)
-            vis_h = min(avail_h * 0.62, box_w * 0.98)
-            self.clock_display.height = vis_h * 1.06
-            self.clock_display.update_layout_metrics(box_w, vis_h)
-            self.date_lbl.font_size = max(dp(17), width * 0.048)
-
         self.root_float.do_layout()
-        self.clock_display.do_layout()
-        Clock.schedule_once(self._force_redraw_colon, 0)
-        Clock.schedule_once(self._force_redraw_colon, 0.12)
+        self.main_box.do_layout()
+        self.clock_display._schedule_layout()
 
         if orientation_changed and self.auto_theme_on_rotate:
-            Clock.schedule_once(lambda dt: self.next_theme(), 0.15)
-
-    def _force_redraw_colon(self, dt):
-        self.clock_display.colon.pos = (
-            self.clock_display.center_x - self.clock_display.colon.width * 0.5,
-            self.clock_display.center_y - self.clock_display.colon.height * 0.5,
-        )
-        self.clock_display.colon._redraw()
+            Clock.schedule_once(lambda dt: self.next_theme(), 0.25)
 
     def _oled_shift(self, dt):
         offsets = [(0, 0), (3, 2), (3, -2), (-3, -2), (-3, 2)]
@@ -1726,7 +2433,21 @@ class StandByClockApp(App):
         self.clock_display.set_time_str(now.strftime("%H:%M"))
         day_short = DAYS_SHORT_RU[now.weekday()]
         month_short = MONTHS_SHORT_RU[now.month - 1]
-        self.date_lbl.text = f"{day_short} {now.day} {month_short}"
+        self.clock_display.set_date_str(f"{day_short} {now.day} {month_short}")
+
+        now_key = now.strftime("%Y-%m-%d %H:%M")
+        if self._snooze_target == now_key:
+            self._snooze_target = None
+            self._last_alarm_minute = now_key
+            self.start_alarm_ringing()
+        elif (
+            self.alarm_enabled
+            and now.hour == self.alarm_hour
+            and now.minute == self.alarm_minute
+            and self._last_alarm_minute != now_key
+        ):
+            self._last_alarm_minute = now_key
+            self.start_alarm_ringing()
 
     def save_config(self):
         cur_font = (
@@ -1743,8 +2464,12 @@ class StandByClockApp(App):
             temp_unit=self.temp_unit,
             auto_theme_on_rotate=self.auto_theme_on_rotate,
             digits_font=cur_font,
+            stretch_digits=self.stretch_digits,
+            glass_mode=self.glass_mode,
             alarm_hour=self.alarm_hour,
             alarm_minute=self.alarm_minute,
+            alarm_enabled=self.alarm_enabled,
+            alarm_sound=self.get_selected_sound(),
         )
 
     def set_city(self, name, lat, lon):
@@ -1776,7 +2501,6 @@ class StandByClockApp(App):
         self.clock_display.set_theme(t)
         self.alarm_badge.set_theme(t)
         self.weather_card.set_theme(t)
-        self.date_lbl.color = t["text"]
         self.city_lbl.color = t["text"]
         self.temp_lbl.color = t["text"]
         self.desc_lbl.color = t["subtext"]
