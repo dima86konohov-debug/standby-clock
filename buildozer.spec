@@ -16,7 +16,7 @@ fullscreen = 1
 android.permissions = INTERNET,WAKE_LOCK,com.android.alarm.permission.SET_ALARM
 android.wakelock = True
 
-p4a.branch = v2026.05.09
+p4a.branch = develop
 android.api = 35
 android.minapi = 24
 android.ndk = 28c
