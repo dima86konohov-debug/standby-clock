@@ -1,4 +1,4 @@
-[app]
+[pp]
 title = GlassClock
 package.name = glassclock
 package.domain = org.glassclock.app
