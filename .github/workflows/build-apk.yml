@@ -27,8 +27,8 @@ jobs:
       - name: Системные пакеты для Buildozer
         run: |
           sudo apt-get update
-          sudo apt-get install -y git zip unzip autoconf libtool pkg-config \
-            zlib1g-dev libncurses-dev libtinfo6 cmake \
+          sudo apt-get install -y git zip unzip autoconf libtool libltdl-dev lld \
+            pkg-config zlib1g-dev libncurses-dev libtinfo6 cmake \
             libffi-dev libssl-dev automake autopoint gettext
 
       - name: Установка Buildozer и Cython
@@ -55,9 +55,9 @@ jobs:
           path: |
             .buildozer
             ~/.buildozer
-          key: ${{ runner.os }}-buildozer-v2-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-v3-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            ${{ runner.os }}-buildozer-v2-
+            ${{ runner.os }}-buildozer-v3-
 
       - name: Сборка APK
         run: |
