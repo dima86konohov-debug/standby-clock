@@ -2,55 +2,56 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
 
     steps:
-      - name: Checkout repository
+      - name: Скачиваем код репозитория
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Ставим Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.11'
 
-      
-      - name: Cache Buildozer & Android SDK/NDK
+      - name: Ставим Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Системные пакеты для Buildozer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git zip unzip autoconf libtool pkg-config \
+            zlib1g-dev libncurses-dev libtinfo6 cmake \
+            libffi-dev libssl-dev automake autopoint gettext
+
+      - name: Установка Buildozer и Cython
+        run: |
+          pip install --upgrade pip setuptools wheel
+          pip install buildozer==1.6.0 cython==0.29.36
+
+      - name: Кэш Android SDK и NDK
         uses: actions/cache@v4
         with:
           path: |
+            .buildozer
             ~/.buildozer
-            ~/.gradle
-          key: buildozer-android-v2-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-${{ hashFiles('buildozer.spec') }}
+          restore-keys: |
+            ${{ runner.os }}-buildozer-
 
-        
-
-      - name: Install system dependencies
+      - name: Сборка APK
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            git zip unzip openjdk-17-jdk autoconf libtool pkg-config \
-            zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \
-            cmake libffi-dev libssl-dev
+          yes | buildozer -v android debug
 
-      - name: Install Buildozer and Cython
-        run: |
-          pip install --upgrade pip wheel setuptools
-          pip install cython==0.29.36 buildozer
-
-      - name: Build APK with Buildozer
-        env:
-          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
-        run: |
-          buildozer android debug
-
-      - name: Upload APK artifact
+      - name: Загрузка APK в артефакты
         uses: actions/upload-artifact@v4
         with:
-          name: standby-clock-apk
+          name: GlassClock-APK
           path: bin/*.apk
-          if-no-files-found: error
