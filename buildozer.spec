@@ -1,35 +1,30 @@
 [app]
-
-title = StandBy Clock
-package.name = standbyclock
-package.domain = org.example.standbyclock
+title = GlassClock
+package.name = glassclock
+package.domain = org.glassclock.app
 
 source.dir = .
-source.include_exts = py,png,jpg,kv,atlas,ttf,json
-source.include_dirs = fonts
+source.include_exts = py,png,jpg,kv,ttf,otf,json
 
 version = 1.0.0
 
-requirements = python3,kivy,pillow,certifi,android,pyjnius
+requirements = python3,kivy==2.3.0,pillow,openssl,certifi,pyjnius
 
 orientation = all
 fullscreen = 1
 
-android.permissions = INTERNET,SET_ALARM,WAKE_LOCK
+android.permissions = INTERNET,WAKE_LOCK,com.android.alarm.permission.SET_ALARM
+android.wakelock = True
 
-# Целевая версия SDK и NDK/API
-android.api = 34
-android.minapi = 21
-android.ndk = 25b
+android.api = 35
+android.minapi = 24
+android.ndk = 27c
+android.archs = arm64-v8a,armeabi-v7a
 android.accept_sdk_license = True
 
-# Сборка для современных Android-устройств (arm64-v8a) и части старых (armeabi-v7a)
-android.archs = arm64-v8a,armeabi-v7a
-
-# Позволяем отображать контент в зоне выреза камеры (notch/cutout)
-android.manifest.intent_filters =
+# Если положите иконку icon.png (512x512) рядом с main.py, уберите # ниже:
+# icon.filename = %(source.dir)s/icon.png
 
 [buildozer]
-
 log_level = 2
 warn_on_root = 1
