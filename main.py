@@ -624,8 +624,13 @@ UI_FONT_NAMES = {
     "clock.ttf",
 }
 FONT_EXTS = (".ttf", ".otf")
-SOUND_EXTS = (".mp3", ".ogg", ".wav")
+SOUND_EXTS = (".mp3", ".ogg", ".wav", ".m4a", ".aac", ".flac", ".opus")
 
+CUSTOM_SOUND_TITLES = {
+    "piano": "Фортепиано",
+    "twin_peaks": "Твин Пикс",
+    "birds": "Щебетание птиц",
+}
 
 def _natural_sort_key(path):
     name = os.path.basename(path).lower()
@@ -760,7 +765,8 @@ def discover_alarm_sounds():
 def sound_display_name(sound_id):
     if sound_id == SYSTEM_SOUND_ID or not sound_id:
         return "Системная"
-    return clean_display_name(sound_id)
+    key = os.path.splitext(os.path.basename(sound_id))[0].lower()
+    return CUSTOM_SOUND_TITLES.get(key, clean_display_name(sound_id))
 
 
 def get_digits_font():
@@ -780,6 +786,38 @@ def http_get_json(url, timeout=10):
         ctx = ssl.create_default_context()
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def get_battery_info():
+    """Читает уровень заряда (%) и статус зарядки на Android без лишних разрешений."""
+    if platform != "android":
+        return None, False
+    try:
+        from jnius import autoclass
+
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        IntentFilter = autoclass("android.content.IntentFilter")
+        Intent = autoclass("android.content.Intent")
+        BatteryManager = autoclass("android.os.BatteryManager")
+
+        ctx = PythonActivity.mActivity
+        ifilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        b_status = ctx.registerReceiver(None, ifilter)
+        if b_status is None:
+            return None, False
+        level = b_status.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        scale = b_status.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        status = b_status.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        charging = status in (
+            BatteryManager.BATTERY_STATUS_CHARGING,
+            BatteryManager.BATTERY_STATUS_FULL,
+        )
+        if level >= 0 and scale > 0:
+            pct = max(0, min(100, int(round(level * 100.0 / scale))))
+            return pct, charging
+    except Exception:
+        pass
+    return None, False
 
 
 def open_android_clock_app():
@@ -1134,6 +1172,180 @@ class AlarmIcon(Widget):
             )
 
 
+class BatteryGlyph(Widget):
+    """Векторная иконка батареи + молния при зарядке (или луна для ночного режима)."""
+
+    def __init__(self, theme, **kwargs):
+        super().__init__(**kwargs)
+        self.theme = theme
+        self.level = None
+        self.charging = False
+        self.night_mode = False
+        self.bind(pos=self._redraw, size=self._redraw)
+
+    def update_state(self, level, charging, night_mode, theme):
+        self.level = level
+        self.charging = charging
+        self.night_mode = night_mode
+        self.theme = theme
+        self._redraw()
+
+    def _redraw(self, *args):
+        self.canvas.clear()
+        w, h = self.width, self.height
+        if w <= 4 or h <= 4:
+            return
+        cx, cy = self.center_x, self.center_y
+
+        with self.canvas:
+            if self.level is None:
+                r = min(w, h) * 0.34
+                Color(*(self.theme["accent"] if self.night_mode else self.theme["text"]))
+                Line(
+                    circle=(cx, cy, r, 35, 295),
+                    width=max(1.4, r * 0.22),
+                    cap="round",
+                )
+                return
+
+            bw = min(w * 0.78, dp(22))
+            bh = min(h * 0.62, dp(12))
+            bx = cx - bw * 0.5 - dp(1)
+            by = cy - bh * 0.5
+            r = dp(2.5)
+
+            frame_col = (
+                self.theme["accent"] if self.night_mode else self.theme["text"]
+            )
+            Color(*frame_col)
+            Line(rounded_rectangle=(bx, by, bw, bh, r), width=dp(1.1))
+            RoundedRectangle(
+                pos=(bx + bw + dp(1.2), cy - bh * 0.22),
+                size=(dp(2.0), bh * 0.44),
+                radius=[dp(1)],
+            )
+
+            if self.charging:
+                fill_col = (0.24, 0.90, 0.50, 0.95)
+            elif self.level <= 20:
+                fill_col = (1.0, 0.28, 0.24, 0.95)
+            else:
+                fill_col = frame_col
+
+            pad = dp(2.0)
+            inner_max = max(1, bw - pad * 2)
+            fill_w = max(dp(2), inner_max * (self.level / 100.0))
+            Color(*fill_col)
+            RoundedRectangle(
+                pos=(bx + pad, by + pad),
+                size=(fill_w, max(1, bh - pad * 2)),
+                radius=[dp(1.2)],
+            )
+
+            if self.charging:
+                Color(1, 1, 1, 0.96)
+                zx = bx + bw * 0.50
+                Line(
+                    points=[
+                        zx + dp(1.5), cy + bh * 0.32,
+                        zx - dp(1.8), cy + dp(0.3),
+                        zx + dp(1.6), cy - dp(0.3),
+                        zx - dp(1.4), cy - bh * 0.32,
+                    ],
+                    width=dp(1.2),
+                    cap="round",
+                    joint="round",
+                )
+
+
+class BatteryBadge(BoxLayout):
+    """Верхний левый бейдж: заряд/зарядка + переключение ночного режима в 1 тап."""
+
+    def __init__(self, theme, on_tap=None, **kwargs):
+        super().__init__(
+            orientation="horizontal",
+            spacing=dp(5),
+            padding=[dp(10), dp(4), dp(11), dp(4)],
+            size_hint=(None, None),
+            size=(dp(88), dp(32)),
+            **kwargs,
+        )
+        self.theme = theme
+        self.on_tap = on_tap
+        self._pressed = False
+        self.night_mode = False
+
+        self.glyph = BatteryGlyph(
+            theme=theme,
+            size_hint=(None, None),
+            size=(dp(26), dp(20)),
+            pos_hint={"center_y": 0.5},
+        )
+        self.pct_lbl = Label(
+            text="Ночь",
+            font_name=get_font(bold=True),
+            font_size=sp(13),
+            size_hint=(None, 1),
+            width=dp(42),
+            halign="left",
+            valign="middle",
+            color=theme["text"],
+        )
+        self.pct_lbl.bind(size=self.pct_lbl.setter("text_size"))
+
+        self.add_widget(self.glyph)
+        self.add_widget(self.pct_lbl)
+        self.bind(pos=self._redraw, size=self._redraw)
+        self._redraw()
+
+    def update_status(self, level, charging, night_mode, theme):
+        self.theme = theme
+        self.night_mode = night_mode
+        self.glyph.update_state(level, charging, night_mode, theme)
+        if level is None:
+            self.pct_lbl.text = "Ночь"
+        else:
+            self.pct_lbl.text = f"{level}%"
+        self.pct_lbl.color = (
+            theme["accent"] if night_mode else theme["text"]
+        )
+        self._redraw()
+
+    def on_touch_down(self, touch):
+        if self.disabled or not self.parent or not self.collide_point(*touch.pos):
+            return super().on_touch_down(touch)
+        self._pressed = True
+        touch.grab(self)
+        return True
+
+    def on_touch_up(self, touch):
+        if touch.grab_current is self:
+            touch.ungrab(self)
+            was_pressed = self._pressed
+            self._pressed = False
+            if was_pressed and self.collide_point(*touch.pos) and callable(self.on_tap):
+                self.on_tap()
+            return True
+        return super().on_touch_up(touch)
+
+    def _redraw(self, *args):
+        self.canvas.before.clear()
+        r = self.height * 0.5
+        border = (
+            self.theme["accent"]
+            if self.night_mode
+            else self.theme["card_border"]
+        )
+        with self.canvas.before:
+            Color(*self.theme["card_bg"])
+            RoundedRectangle(pos=self.pos, size=self.size, radius=[r])
+            Color(*border)
+            Line(
+                rounded_rectangle=(self.x, self.y, self.width, self.height, r),
+                width=dp(1.2 if self.night_mode else 0.9),
+            )
+
+
 class AlarmBadge(BoxLayout):
     def __init__(
         self, theme, hour=7, minute=0, enabled=False, on_tap=None, **kwargs
@@ -1258,10 +1470,9 @@ class GlassCard(BoxLayout):
                 rounded_rectangle=(self.x, self.y, self.width, self.height, r),
                 width=dp(1.0),
             )
-
-
+            
 class GlassClockDisplay(Widget):
-    """Чистый Widget без вмешательства FloatLayout: сам контролирует дату, цифры и двоеточие при любом повороте."""
+    """Чистый Widget: управляет датой, цифрами, двоеточием и жестами (тап + свайп яркости)."""
 
     def __init__(
         self,
@@ -1270,6 +1481,9 @@ class GlassClockDisplay(Widget):
         stretch_digits=True,
         glass_mode=True,
         on_digits_tap=None,
+        on_bg_tap=None,
+        on_dim_drag=None,
+        get_dim=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -1278,6 +1492,9 @@ class GlassClockDisplay(Widget):
         self.stretch_digits = stretch_digits
         self.glass_mode = glass_mode
         self.on_digits_tap = on_digits_tap
+        self.on_bg_tap = on_bg_tap
+        self.on_dim_drag = on_dim_drag
+        self.get_dim = get_dim
 
         self._last_hhmm = "00:00"
         self._last_date = ""
@@ -1362,10 +1579,39 @@ class GlassClockDisplay(Widget):
         )
 
     def on_touch_down(self, touch):
-        if self._is_digit_hit(touch.pos) and callable(self.on_digits_tap):
-            self.on_digits_tap()
-            return True
-        return super().on_touch_down(touch)
+        if not self.collide_point(*touch.pos):
+            return super().on_touch_down(touch)
+        touch.ud["gc_start"] = (touch.x, touch.y)
+        touch.ud["gc_moved"] = False
+        touch.ud["gc_start_dim"] = self.get_dim() if callable(self.get_dim) else 0.0
+        touch.grab(self)
+        return True
+
+    def on_touch_move(self, touch):
+        if touch.grab_current is not self:
+            return super().on_touch_move(touch)
+        sx, sy = touch.ud.get("gc_start", (touch.x, touch.y))
+        dy = touch.y - sy
+        if abs(dy) > dp(14):
+            touch.ud["gc_moved"] = True
+        if touch.ud.get("gc_moved") and callable(self.on_dim_drag):
+            span = max(dp(180), self.height * 0.55)
+            new_dim = touch.ud["gc_start_dim"] - (dy / span) * 0.78
+            self.on_dim_drag(new_dim)
+        return True
+
+    def on_touch_up(self, touch):
+        if touch.grab_current is not self:
+            return super().on_touch_up(touch)
+        touch.ungrab(self)
+        if not touch.ud.get("gc_moved"):
+            if self._is_digit_hit(touch.pos):
+                if callable(self.on_digits_tap):
+                    self.on_digits_tap()
+            elif self.collide_point(*touch.pos):
+                if callable(self.on_bg_tap):
+                    self.on_bg_tap()
+        return True
 
     def set_font_file(self, font_path):
         self.font_name = font_path
@@ -1977,9 +2223,8 @@ class FontPickerModal(ModalView):
             self.on_picked()
         self.dismiss()
 
-class ThemeSwatch(Widget):
-    """Цветной кружочек-превью для списка тем."""
 
+class ThemeSwatch(Widget):
     def __init__(self, theme, **kwargs):
         super().__init__(**kwargs)
         self.theme = theme
@@ -2005,8 +2250,6 @@ class ThemeSwatch(Widget):
 
 
 class ThemePickerModal(ModalView):
-    """Окно выбора из 50 тем с цветным превью и фильтром."""
-
     def __init__(self, app_ref, on_picked=None, **kwargs):
         super().__init__(**kwargs)
         self.app_ref = app_ref
@@ -2123,7 +2366,7 @@ class ThemePickerModal(ModalView):
         if callable(self.on_picked):
             self.on_picked()
         self.dismiss()
-
+        
 class CitySearchModal(ModalView):
     def __init__(self, app_ref, **kwargs):
         super().__init__(**kwargs)
@@ -2134,7 +2377,7 @@ class CitySearchModal(ModalView):
 
         root = BoxLayout(orientation="vertical", padding=dp(15), spacing=dp(9))
         with root.canvas.before:
-            Color(0.07, 0.09, 0.15, 0.96)
+            Color(0.07, 0.09, 0.15, 0.97)
             self._bg_rect = RoundedRectangle(
                 pos=root.pos, size=root.size, radius=[dp(24)]
             )
@@ -2181,7 +2424,6 @@ class CitySearchModal(ModalView):
         )
         root.add_widget(header)
 
-        # Единый ScrollView, чтобы все настройки удобно скроллились даже в горизонтальном режиме
         outer_scroll = ScrollView()
         content_col = BoxLayout(
             orientation="vertical", size_hint_y=None, spacing=dp(9)
@@ -2250,7 +2492,6 @@ class CitySearchModal(ModalView):
         alarm_top.add_widget(self.alarm_min1_btn)
         alarm_top.add_widget(self.alarm_toggle_btn)
 
-        # Строка выбора мелодии из sounds/ или Системная
         self.sound_btn = PillButton(
             text=self._sound_btn_text(),
             size_hint_y=None,
@@ -2324,6 +2565,34 @@ class CitySearchModal(ModalView):
         font_row.add_widget(self.glass_btn)
         font_row.add_widget(self.font_pick_btn)
         content_col.add_widget(font_row)
+
+        # --- Формат времени, мигание точек и яркость ---
+        clock_opt_row = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(6))
+        self.h24_btn = PillButton(
+            text="Формат: 24ч" if app_ref.use_24h else "Формат: 12ч",
+            bg_rgba=(1, 1, 1, 0.14),
+            radius=13,
+            font_size=sp(12),
+            on_release=self._toggle_24h,
+        )
+        self.blink_btn = PillButton(
+            text="Точки: Мигают" if app_ref.blink_colon else "Точки: Горят",
+            bg_rgba=(1, 1, 1, 0.14),
+            radius=13,
+            font_size=sp(12),
+            on_release=self._toggle_blink,
+        )
+        self.bright_btn = PillButton(
+            text=self._bright_text(),
+            bg_rgba=(1, 1, 1, 0.14),
+            radius=13,
+            font_size=sp(12),
+            on_release=self._cycle_brightness,
+        )
+        clock_opt_row.add_widget(self.h24_btn)
+        clock_opt_row.add_widget(self.blink_btn)
+        clock_opt_row.add_widget(self.bright_btn)
+        content_col.add_widget(clock_opt_row)
 
         # --- Поиск города ---
         search_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
@@ -2417,9 +2686,53 @@ class CitySearchModal(ModalView):
         rotate_row.add_widget(self.rotate_theme_btn)
         content_col.add_widget(rotate_row)
 
+        hint_lbl = Label(
+            text=(
+                "Жесты: тап фон — тема  •  тап цифры — шрифт\n"
+                "свайп вверх/вниз — яркость  •  тап батарея — ночь"
+            ),
+            size_hint_y=None,
+            height=dp(38),
+            font_size=sp(11),
+            halign="center",
+            valign="middle",
+            color=(0.72, 0.80, 0.92, 0.65),
+        )
+        hint_lbl.bind(size=hint_lbl.setter("text_size"))
+        content_col.add_widget(hint_lbl)
+
         outer_scroll.add_widget(content_col)
         root.add_widget(outer_scroll)
         self.add_widget(root)
+
+    def _bright_text(self):
+        pct = round((1.0 - self.app_ref.screen_dim) * 100)
+        return f"Яркость: {pct}%"
+
+    def _cycle_brightness(self, *args):
+        cur_pct = round((1.0 - self.app_ref.screen_dim) * 100)
+        if cur_pct > 80:
+            new_dim = 0.35
+        elif cur_pct > 55:
+            new_dim = 0.60
+        elif cur_pct > 30:
+            new_dim = 0.75
+        else:
+            new_dim = 0.0
+        self.app_ref.set_screen_dim(new_dim, show_toast=False)
+        self.bright_btn.text = self._bright_text()
+
+    def _toggle_24h(self, *args):
+        self.app_ref.toggle_24h()
+        self.h24_btn.text = (
+            "Формат: 24ч" if self.app_ref.use_24h else "Формат: 12ч"
+        )
+
+    def _toggle_blink(self, *args):
+        self.app_ref.toggle_blink_colon()
+        self.blink_btn.text = (
+            "Точки: Мигают" if self.app_ref.blink_colon else "Точки: Горят"
+        )
 
     def _sound_btn_text(self):
         cur = self.app_ref.get_selected_sound()
@@ -2580,11 +2893,18 @@ class StandByClockApp(App):
             found.append(fallback)
         return found
 
+    def _find_oled_night_idx(self):
+        for i, t in enumerate(THEMES):
+            if "StandBy Night" in t["name"]:
+                return i
+        return 0
+
     def build(self):
         store_path = os.path.join(self.user_data_dir, "settings.json")
         self.store = JsonStore(store_path)
 
-        if self.store.exists("config"):
+        first_launch = not self.store.exists("config")
+        if not first_launch:
             cfg = self.store.get("config")
             self.city_name = cfg.get("city_name", "Москва")
             self.lat = cfg.get("lat", 55.7558)
@@ -2599,6 +2919,12 @@ class StandByClockApp(App):
             self.alarm_minute = int(cfg.get("alarm_minute", 0)) % 60
             self.alarm_enabled = bool(cfg.get("alarm_enabled", False))
             saved_sound = cfg.get("alarm_sound", SYSTEM_SOUND_ID)
+            self.use_24h = bool(cfg.get("use_24h", True))
+            self.blink_colon = bool(cfg.get("blink_colon", True))
+            self.screen_dim = float(cfg.get("screen_dim", 0.0))
+            self.night_mode = bool(cfg.get("night_mode", False))
+            self._pre_night_theme = int(cfg.get("pre_night_theme", 0)) % len(THEMES)
+            self._pre_night_dim = float(cfg.get("pre_night_dim", 0.0))
         else:
             self.city_name = "Москва"
             self.lat = 55.7558
@@ -2613,7 +2939,14 @@ class StandByClockApp(App):
             self.alarm_minute = 0
             self.alarm_enabled = False
             saved_sound = SYSTEM_SOUND_ID
+            self.use_24h = True
+            self.blink_colon = True
+            self.screen_dim = 0.0
+            self.night_mode = False
+            self._pre_night_theme = 0
+            self._pre_night_dim = 0.0
 
+        self.screen_dim = max(0.0, min(0.78, self.screen_dim))
         self.current_theme = THEMES[self.theme_idx]
         self.weather_data = None
         self.shift_step = 0
@@ -2652,6 +2985,9 @@ class StandByClockApp(App):
             stretch_digits=self.stretch_digits,
             glass_mode=self.glass_mode,
             on_digits_tap=self.next_digits_font,
+            on_bg_tap=self.next_theme,
+            on_dim_drag=lambda val: self.set_screen_dim(val, show_toast=True),
+            get_dim=lambda: self.screen_dim,
             size_hint=(1, 1),
         )
 
@@ -2669,7 +3005,7 @@ class StandByClockApp(App):
             text=f"{self.city_name}",
             font_name=get_font(bold=True),
             font_size=sp(14),
-            size_hint_x=0.38,
+            size_hint_x=0.35,
             halign="left",
             valign="middle",
             shorten=True,
@@ -2679,10 +3015,10 @@ class StandByClockApp(App):
         self.city_lbl.bind(size=self.city_lbl.setter("text_size"))
 
         self.details_lbl = Label(
-            text="--° / --°",
+            text="--°..--°",
             font_name=get_font(bold=False),
             font_size=sp(12),
-            size_hint_x=0.62,
+            size_hint_x=0.65,
             halign="right",
             valign="middle",
             shorten=True,
@@ -2778,7 +3114,13 @@ class StandByClockApp(App):
         self.main_box.add_widget(self.clock_display)
         self.main_box.add_widget(self.weather_card)
 
-        # Нажатие на верхнюю пилюлю 07:00 теперь сразу открывает настройки будильника и приложения
+        self.battery_badge = BatteryBadge(
+            theme=self.current_theme,
+            on_tap=self.toggle_night_mode,
+            pos_hint={"x": 0.04, "top": 0.96},
+        )
+        self.root_float.add_widget(self.battery_badge)
+
         self.alarm_badge = AlarmBadge(
             theme=self.current_theme,
             hour=self.alarm_hour,
@@ -2789,24 +3131,137 @@ class StandByClockApp(App):
         )
         self.root_float.add_widget(self.alarm_badge)
 
-        self.clock_display.bind(on_touch_down=self._on_clock_tap)
+        self.toast_lbl = Label(
+            text="",
+            font_name=get_font(bold=True),
+            font_size=sp(12),
+            size_hint=(None, None),
+            size=(dp(260), dp(30)),
+            pos_hint={"center_x": 0.5, "top": 0.90},
+            color=(1, 1, 1, 0.96),
+            opacity=0,
+        )
+        with self.toast_lbl.canvas.before:
+            Color(0.08, 0.10, 0.16, 0.80)
+            self._toast_bg = RoundedRectangle(
+                pos=self.toast_lbl.pos,
+                size=self.toast_lbl.size,
+                radius=[dp(15)],
+            )
+        self.toast_lbl.bind(
+            pos=lambda inst, *_: setattr(self._toast_bg, "pos", inst.pos),
+            size=lambda inst, *_: setattr(self._toast_bg, "size", inst.size),
+        )
+        self.root_float.add_widget(self.toast_lbl)
+
+        with self.root_float.canvas.after:
+            self._dim_color = Color(0, 0, 0, self.screen_dim)
+            self._dim_rect = Rectangle(
+                pos=self.root_float.pos, size=self.root_float.size
+            )
+        self.root_float.bind(
+            pos=self._update_dim_rect, size=self._update_dim_rect
+        )
 
         Window.bind(size=self._on_resize)
         self._on_resize(Window, Window.size)
 
         self._colon_state = True
         self._update_clock(0)
+        self._update_battery(0)
         Clock.schedule_interval(self._update_clock, 1)
         Clock.schedule_interval(self._blink_colon, 0.5)
+        Clock.schedule_interval(self._update_battery, 20)
         Clock.schedule_interval(lambda dt: self.fetch_weather(), 900)
         Clock.schedule_interval(self._oled_shift, 60)
         self.fetch_weather()
 
+        if first_launch:
+            Clock.schedule_once(
+                lambda dt: self.show_toast(
+                    "Свайп — яркость  •  Тап цифры — шрифт", duration=4.0
+                ),
+                1.0,
+            )
+
         return self.root_float
 
+    def _update_dim_rect(self, *args):
+        self._dim_rect.pos = self.root_float.pos
+        self._dim_rect.size = self.root_float.size
+
+    def show_toast(self, text, duration=1.8):
+        self.toast_lbl.text = text
+        self.toast_lbl.width = min(
+            Window.width * 0.86, max(dp(150), len(text) * dp(8) + dp(28))
+        )
+        self.toast_lbl.opacity = 1
+        Clock.unschedule(self._hide_toast)
+        Clock.schedule_once(self._hide_toast, duration)
+
+    def _hide_toast(self, dt):
+        self.toast_lbl.opacity = 0
+
+    def set_screen_dim(self, dim_val, show_toast=False):
+        self.screen_dim = max(0.0, min(0.78, float(dim_val)))
+        self._dim_color.a = self.screen_dim
+        self.root_float.canvas.ask_update()
+        if show_toast:
+            pct = round((1.0 - self.screen_dim) * 100)
+            self.show_toast(f"Яркость: {pct}%", duration=1.2)
+        Clock.unschedule(self._save_dim_debounced)
+        Clock.schedule_once(self._save_dim_debounced, 0.4)
+
+    def _save_dim_debounced(self, dt):
+        self.save_config()
+
+    def toggle_night_mode(self):
+        self.night_mode = not self.night_mode
+        if self.night_mode:
+            self._pre_night_theme = self.theme_idx
+            self._pre_night_dim = self.screen_dim
+            oled_idx = self._find_oled_night_idx()
+            self.theme_idx = oled_idx
+            self.current_theme = THEMES[oled_idx]
+            self.screen_dim = max(self.screen_dim, 0.45)
+            self._dim_color.a = self.screen_dim
+            self.show_toast("Ночной режим OLED")
+        else:
+            self.theme_idx = self._pre_night_theme % len(THEMES)
+            self.current_theme = THEMES[self.theme_idx]
+            self.screen_dim = self._pre_night_dim
+            self._dim_color.a = self.screen_dim
+            self.show_toast("Дневной режим")
+        self.save_config()
+        self._apply_theme()
+        self._update_battery(0)
+
+    def _update_battery(self, dt):
+        pct, charging = get_battery_info()
+        self.battery_badge.update_status(
+            pct, charging, self.night_mode, self.current_theme
+        )
+
     def _blink_colon(self, dt):
+        if not self.blink_colon:
+            if not self._colon_state:
+                self._colon_state = True
+                self.clock_display.set_colon_visible(True)
+            return
         self._colon_state = not self._colon_state
         self.clock_display.set_colon_visible(self._colon_state)
+
+    def toggle_24h(self):
+        self.use_24h = not self.use_24h
+        self._update_clock(0)
+        self.save_config()
+
+    def toggle_blink_colon(self):
+        self.blink_colon = not self.blink_colon
+        if not self.blink_colon:
+            self._colon_state = True
+            self.clock_display.set_colon_visible(True)
+        self.save_config()
 
     def get_selected_sound(self):
         if not self.alarm_sounds:
@@ -2856,6 +3311,7 @@ class StandByClockApp(App):
         if snooze:
             target = datetime.now() + timedelta(minutes=5)
             self._snooze_target = target.strftime("%Y-%m-%d %H:%M")
+            self.show_toast(f"Будильник отложен до {target.strftime('%H:%M')}")
         else:
             self._snooze_target = None
 
@@ -2879,21 +3335,13 @@ class StandByClockApp(App):
         self.clock_display.set_glass_mode(self.glass_mode)
         self.save_config()
 
-    def _on_clock_tap(self, inst, touch):
-        if self.alarm_badge.collide_point(*touch.pos):
-            return False
-        if self.clock_display._is_digit_hit(touch.pos):
-            return False
-        if inst.collide_point(*touch.pos):
-            self.next_theme()
-            return True
-        return False
-
     def on_start(self):
         self._apply_android_fullscreen()
+        self._update_battery(0)
 
     def on_resume(self):
         self._apply_android_fullscreen()
+        self._update_battery(0)
 
     def on_stop(self):
         self.alarm_audio.stop()
@@ -2965,12 +3413,14 @@ class StandByClockApp(App):
             self.main_box.orientation = "horizontal"
             self.clock_display.size_hint = (0.52, 1)
             self.weather_card.size_hint = (0.48, 1)
+            self.battery_badge.pos_hint = {"x": 0.02, "top": 0.96}
             self.alarm_badge.pos_hint = {"right": 0.51, "top": 0.96}
         else:
             self.main_box.orientation = "vertical"
             self.clock_display.size_hint = (1, 1)
             self.weather_card.size_hint = (1, None)
             self.weather_card.height = dp(138)
+            self.battery_badge.pos_hint = {"x": 0.04, "top": 0.96}
             self.alarm_badge.pos_hint = {"right": 0.96, "top": 0.96}
 
         self.root_float.do_layout()
@@ -2993,10 +3443,19 @@ class StandByClockApp(App):
 
     def _update_clock(self, dt):
         now = datetime.now()
-        self.clock_display.set_time_str(now.strftime("%H:%M"))
+        if self.use_24h:
+            hhmm = now.strftime("%H:%M")
+            ampm = ""
+        else:
+            hhmm = now.strftime("%I:%M")
+            ampm = "  AM" if now.hour < 12 else "  PM"
+
+        self.clock_display.set_time_str(hhmm)
         day_short = DAYS_SHORT_RU[now.weekday()]
         month_short = MONTHS_SHORT_RU[now.month - 1]
-        self.clock_display.set_date_str(f"{day_short} {now.day} {month_short}")
+        self.clock_display.set_date_str(
+            f"{day_short} {now.day} {month_short}{ampm}"
+        )
 
         now_key = now.strftime("%Y-%m-%d %H:%M")
         if self._snooze_target == now_key:
@@ -3033,6 +3492,12 @@ class StandByClockApp(App):
             alarm_minute=self.alarm_minute,
             alarm_enabled=self.alarm_enabled,
             alarm_sound=self.get_selected_sound(),
+            use_24h=self.use_24h,
+            blink_colon=self.blink_colon,
+            screen_dim=self.screen_dim,
+            night_mode=self.night_mode,
+            pre_night_theme=self._pre_night_theme,
+            pre_night_dim=self._pre_night_dim,
         )
 
     def set_city(self, name, lat, lon):
@@ -3055,6 +3520,8 @@ class StandByClockApp(App):
     def select_theme(self, idx):
         self.theme_idx = idx % len(THEMES)
         self.current_theme = THEMES[self.theme_idx]
+        if self.night_mode and self.theme_idx != self._find_oled_night_idx():
+            self.night_mode = False
         self.save_config()
         self._apply_theme()
 
@@ -3074,6 +3541,7 @@ class StandByClockApp(App):
         for h_time, h_icon, h_temp in self.hourly_items:
             h_time.color = t["subtext"]
             h_temp.color = t["text"]
+        self._update_battery(0)
         self._render_weather()
 
     def open_settings(self):
@@ -3088,7 +3556,7 @@ class StandByClockApp(App):
             url = (
                 f"https://api.open-meteo.com/v1/forecast"
                 f"?latitude={self.lat}&longitude={self.lon}"
-                f"&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,is_day"
+                f"&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,is_day"
                 f"&hourly=temperature_2m,weather_code"
                 f"&daily=temperature_2m_max,temperature_2m_min"
                 f"&timezone=auto&forecast_days=2"
@@ -3118,6 +3586,7 @@ class StandByClockApp(App):
         hourly = self.weather_data.get("hourly", {})
 
         temp = cur.get("temperature_2m", 0)
+        hum = cur.get("relative_humidity_2m", None)
         wind = cur.get("wind_speed_10m", 0)
         code = cur.get("weather_code", 0)
         is_day = cur.get("is_day", 1)
@@ -3129,8 +3598,10 @@ class StandByClockApp(App):
 
         tmax = daily.get("temperature_2m_max", [temp])[0]
         tmin = daily.get("temperature_2m_min", [temp])[0]
+        hum_part = f"  •  {round(hum)}%" if hum is not None else ""
         self.details_lbl.text = (
-            f"макс {self._fmt_temp(tmax)} / мин {self._fmt_temp(tmin)}  •  {round(wind)} км/ч"
+            f"{self._fmt_temp(tmin)}..{self._fmt_temp(tmax)}"
+            f"{hum_part}  •  {round(wind)} км/ч"
         )
 
         h_times = hourly.get("time", [])
