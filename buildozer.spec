@@ -5,6 +5,7 @@ package.domain = org.glassclock.app
 
 source.dir = .
 source.include_exts = py,png,jpg,kv,ttf,otf,json,mp3,ogg,wav
+source.exclude_dirs = tests, bin, venv, .git, .github, .buildozer, keystore
 
 version = 1.0.0
 
@@ -22,6 +23,7 @@ android.minapi = 24
 android.ndk = 28c
 android.archs = arm64-v8a,armeabi-v7a
 android.accept_sdk_license = True
+android.release_artifact = apk
 
 # icon.filename = %(source.dir)s/icon.png
 
