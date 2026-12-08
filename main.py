@@ -732,6 +732,8 @@ def discover_clock_digit_fonts():
     if os.path.isdir(CLOCK_DIGITS_DIR):
         for root_dir, _, files in os.walk(CLOCK_DIGITS_DIR):
             for fname in sorted(files):
+                if fname.startswith("."):
+                    continue
                 if fname.lower().endswith(FONT_EXTS):
                     found.append(os.path.join(root_dir, fname))
         found.sort(key=_natural_sort_key)
@@ -742,6 +744,8 @@ def discover_clock_digit_fonts():
             if os.path.abspath(root_dir).startswith(os.path.abspath(CLOCK_DIGITS_DIR)):
                 continue
             for fname in sorted(files):
+                if fname.startswith("."):
+                    continue
                 low = fname.lower()
                 if low.endswith(FONT_EXTS) and low not in UI_FONT_NAMES:
                     extra.append(os.path.join(root_dir, fname))
@@ -756,6 +760,8 @@ def discover_alarm_sounds():
     if os.path.isdir(SOUNDS_DIR):
         for root_dir, _, files in os.walk(SOUNDS_DIR):
             for fname in sorted(files):
+                if fname.startswith("."):
+                    continue
                 if fname.lower().endswith(SOUND_EXTS):
                     found.append(os.path.join(root_dir, fname))
         found.sort(key=_natural_sort_key)
@@ -776,7 +782,7 @@ def get_digits_font():
     return get_font(bold=False), False
 
 
-def http_get_json(url, timeout=10):
+def http_get_json(url, timeout=10, max_bytes=1_048_576):
     req = urllib.request.Request(
         url, headers={"User-Agent": "GlassClockStandBy/1.0"}
     )
@@ -785,7 +791,11 @@ def http_get_json(url, timeout=10):
     else:
         ctx = ssl.create_default_context()
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        raw = resp.read(max_bytes)
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Unexpected JSON response")
+    return data
 
 
 def get_battery_info():
@@ -886,6 +896,7 @@ class AlarmAudioController:
         return wav_path
 
     def _play_android_custom_file(self, filepath):
+        mp = None
         try:
             from jnius import autoclass
 
@@ -916,6 +927,11 @@ class AlarmAudioController:
             self._media_player = mp
             return True
         except Exception:
+            if mp is not None:
+                try:
+                    mp.release()
+                except Exception:
+                    pass
             return False
 
     def _play_android_system_ringtone(self):
@@ -1469,8 +1485,8 @@ class GlassCard(BoxLayout):
             Line(
                 rounded_rectangle=(self.x, self.y, self.width, self.height, r),
                 width=dp(1.0),
-            )
-            
+            )	
+         
 class GlassClockDisplay(Widget):
     """Чистый Widget: управляет датой, цифрами, двоеточием и жестами (тап + свайп яркости)."""
 
@@ -1741,7 +1757,12 @@ class GlassClockDisplay(Widget):
 
         dummy = Image.new("L", (16, 16), 0)
         d_draw = ImageDraw.Draw(dummy)
-        bb = d_draw.textbbox((0, 0), ch, font=pil_font)
+        try:
+            bb = d_draw.textbbox((0, 0), ch, font=pil_font)
+            if not bb:
+                bb = (0, 0, max(20, ref_w // 2), max(40, ref_h))
+        except Exception:
+            bb = (0, 0, max(20, ref_w // 2), max(40, ref_h))
         gw = max(8, bb[2] - bb[0])
 
         pad_x = max(6, int(ref_w * 0.06))
@@ -1750,9 +1771,12 @@ class GlassClockDisplay(Widget):
         strip_h = ref_h + pad_y * 2
 
         strip = Image.new("L", (strip_w, strip_h), 0)
-        ImageDraw.Draw(strip).text(
-            (pad_x - bb[0], pad_y - top8), ch, fill=255, font=pil_font
-        )
+        try:
+            ImageDraw.Draw(strip).text(
+                (pad_x - bb[0], pad_y - top8), ch, fill=255, font=pil_font
+            )
+        except Exception:
+            pass
 
         out_w = max(20, int(strip_w * scale_x))
         out_h = max(40, int(strip_h * scale_y))
@@ -2846,6 +2870,8 @@ class CitySearchModal(ModalView):
             )
             data = http_get_json(url)
             results = data.get("results", [])
+            if not isinstance(results, list):
+                results = []
             Clock.schedule_once(lambda dt: self._show_results(results))
         except Exception as e:
             Clock.schedule_once(
@@ -2861,7 +2887,13 @@ class CitySearchModal(ModalView):
             return
         self.status_lbl.text = "Выберите город:"
         for item in results:
+            if not isinstance(item, dict):
+                continue
             name = item.get("name", "")
+            lat = item.get("latitude")
+            lon = item.get("longitude")
+            if not name or lat is None or lon is None:
+                continue
             country = item.get("country", "")
             admin = item.get("admin1", "")
             subtitle = ", ".join([x for x in (admin, country) if x])
@@ -2899,56 +2931,76 @@ class StandByClockApp(App):
                 return i
         return 0
 
+    def _set_default_config(self):
+        self.city_name = "Москва"
+        self.lat = 55.7558
+        self.lon = 37.6173
+        self.theme_idx = 0
+        self.temp_unit = "C"
+        self.auto_theme_on_rotate = False
+        self._saved_font = None
+        self.stretch_digits = True
+        self.glass_mode = True
+        self.alarm_hour = 7
+        self.alarm_minute = 0
+        self.alarm_enabled = False
+        self._saved_sound = SYSTEM_SOUND_ID
+        self.use_24h = True
+        self.blink_colon = True
+        self.screen_dim = 0.0
+        self.night_mode = False
+        self._pre_night_theme = 0
+        self._pre_night_dim = 0.0
+
     def build(self):
         store_path = os.path.join(self.user_data_dir, "settings.json")
-        self.store = JsonStore(store_path)
+        self._set_default_config()
+        first_launch = True
 
-        first_launch = not self.store.exists("config")
-        if not first_launch:
-            cfg = self.store.get("config")
-            self.city_name = cfg.get("city_name", "Москва")
-            self.lat = cfg.get("lat", 55.7558)
-            self.lon = cfg.get("lon", 37.6173)
-            self.theme_idx = cfg.get("theme_idx", 0) % len(THEMES)
-            self.temp_unit = cfg.get("temp_unit", "C")
-            self.auto_theme_on_rotate = cfg.get("auto_theme_on_rotate", False)
-            saved_font = cfg.get("digits_font")
-            self.stretch_digits = cfg.get("stretch_digits", True)
-            self.glass_mode = cfg.get("glass_mode", True)
-            self.alarm_hour = int(cfg.get("alarm_hour", 7)) % 24
-            self.alarm_minute = int(cfg.get("alarm_minute", 0)) % 60
-            self.alarm_enabled = bool(cfg.get("alarm_enabled", False))
-            saved_sound = cfg.get("alarm_sound", SYSTEM_SOUND_ID)
-            self.use_24h = bool(cfg.get("use_24h", True))
-            self.blink_colon = bool(cfg.get("blink_colon", True))
-            self.screen_dim = float(cfg.get("screen_dim", 0.0))
-            self.night_mode = bool(cfg.get("night_mode", False))
-            self._pre_night_theme = int(cfg.get("pre_night_theme", 0)) % len(THEMES)
-            self._pre_night_dim = float(cfg.get("pre_night_dim", 0.0))
-        else:
-            self.city_name = "Москва"
-            self.lat = 55.7558
-            self.lon = 37.6173
-            self.theme_idx = 0
-            self.temp_unit = "C"
-            self.auto_theme_on_rotate = False
-            saved_font = None
-            self.stretch_digits = True
-            self.glass_mode = True
-            self.alarm_hour = 7
-            self.alarm_minute = 0
-            self.alarm_enabled = False
-            saved_sound = SYSTEM_SOUND_ID
-            self.use_24h = True
-            self.blink_colon = True
-            self.screen_dim = 0.0
-            self.night_mode = False
-            self._pre_night_theme = 0
-            self._pre_night_dim = 0.0
+        try:
+            self.store = JsonStore(store_path)
+            if self.store.exists("config"):
+                first_launch = False
+                cfg = self.store.get("config")
+                self.city_name = str(cfg.get("city_name", "Москва"))
+                self.lat = float(cfg.get("lat", 55.7558))
+                self.lon = float(cfg.get("lon", 37.6173))
+                self.theme_idx = int(cfg.get("theme_idx", 0)) % len(THEMES)
+                unit = cfg.get("temp_unit", "C")
+                self.temp_unit = "F" if unit == "F" else "C"
+                self.auto_theme_on_rotate = bool(
+                    cfg.get("auto_theme_on_rotate", False)
+                )
+                self._saved_font = cfg.get("digits_font")
+                self.stretch_digits = bool(cfg.get("stretch_digits", True))
+                self.glass_mode = bool(cfg.get("glass_mode", True))
+                self.alarm_hour = int(cfg.get("alarm_hour", 7)) % 24
+                self.alarm_minute = int(cfg.get("alarm_minute", 0)) % 60
+                self.alarm_enabled = bool(cfg.get("alarm_enabled", False))
+                self._saved_sound = cfg.get("alarm_sound", SYSTEM_SOUND_ID)
+                self.use_24h = bool(cfg.get("use_24h", True))
+                self.blink_colon = bool(cfg.get("blink_colon", True))
+                self.screen_dim = float(cfg.get("screen_dim", 0.0))
+                self.night_mode = bool(cfg.get("night_mode", False))
+                self._pre_night_theme = (
+                    int(cfg.get("pre_night_theme", 0)) % len(THEMES)
+                )
+                self._pre_night_dim = float(cfg.get("pre_night_dim", 0.0))
+        except Exception:
+            # Если файл настроек повредился при отключении питания — безопасный сброс
+            try:
+                if os.path.exists(store_path):
+                    os.remove(store_path)
+            except Exception:
+                pass
+            self.store = JsonStore(store_path)
+            self._set_default_config()
 
         self.screen_dim = max(0.0, min(0.78, self.screen_dim))
+        self._pre_night_dim = max(0.0, min(0.78, self._pre_night_dim))
         self.current_theme = THEMES[self.theme_idx]
         self.weather_data = None
+        self._weather_loading = False
         self.shift_step = 0
         self._bg_textures = {}
         self._last_landscape = None
@@ -2959,14 +3011,14 @@ class StandByClockApp(App):
         self._snooze_target = None
 
         self.alarm_sounds = discover_alarm_sounds()
-        if saved_sound in self.alarm_sounds:
-            self.alarm_sound_idx = self.alarm_sounds.index(saved_sound)
+        if self._saved_sound in self.alarm_sounds:
+            self.alarm_sound_idx = self.alarm_sounds.index(self._saved_sound)
         else:
             self.alarm_sound_idx = 0
 
         self.digit_fonts = self._get_available_digit_fonts()
-        if saved_font in self.digit_fonts:
-            self.digit_font_idx = self.digit_fonts.index(saved_font)
+        if self._saved_font in self.digit_fonts:
+            self.digit_font_idx = self.digit_fonts.index(self._saved_font)
         else:
             self.digit_font_idx = 0
 
@@ -3138,6 +3190,10 @@ class StandByClockApp(App):
             size_hint=(None, None),
             size=(dp(260), dp(30)),
             pos_hint={"center_x": 0.5, "top": 0.90},
+            halign="center",
+            valign="middle",
+            shorten=True,
+            shorten_from="right",
             color=(1, 1, 1, 0.96),
             opacity=0,
         )
@@ -3148,10 +3204,13 @@ class StandByClockApp(App):
                 size=self.toast_lbl.size,
                 radius=[dp(15)],
             )
-        self.toast_lbl.bind(
-            pos=lambda inst, *_: setattr(self._toast_bg, "pos", inst.pos),
-            size=lambda inst, *_: setattr(self._toast_bg, "size", inst.size),
-        )
+
+        def _upd_toast(inst, *args):
+            self._toast_bg.pos = inst.pos
+            self._toast_bg.size = inst.size
+            inst.text_size = (max(1, inst.width - dp(20)), inst.height)
+
+        self.toast_lbl.bind(pos=_upd_toast, size=_upd_toast)
         self.root_float.add_widget(self.toast_lbl)
 
         with self.root_float.canvas.after:
@@ -3192,8 +3251,9 @@ class StandByClockApp(App):
 
     def show_toast(self, text, duration=1.8):
         self.toast_lbl.text = text
+        max_w = max(dp(160), Window.width * 0.86)
         self.toast_lbl.width = min(
-            Window.width * 0.86, max(dp(150), len(text) * dp(8) + dp(28))
+            max_w, max(dp(150), len(text) * dp(8) + dp(28))
         )
         self.toast_lbl.opacity = 1
         Clock.unschedule(self._hide_toast)
@@ -3216,22 +3276,28 @@ class StandByClockApp(App):
         self.save_config()
 
     def toggle_night_mode(self):
+        oled_idx = self._find_oled_night_idx()
         self.night_mode = not self.night_mode
         if self.night_mode:
-            self._pre_night_theme = self.theme_idx
-            self._pre_night_dim = self.screen_dim
-            oled_idx = self._find_oled_night_idx()
+            if self.theme_idx != oled_idx:
+                self._pre_night_theme = self.theme_idx
+                self._pre_night_dim = self.screen_dim
             self.theme_idx = oled_idx
             self.current_theme = THEMES[oled_idx]
             self.screen_dim = max(self.screen_dim, 0.45)
             self._dim_color.a = self.screen_dim
             self.show_toast("Ночной режим OLED")
         else:
-            self.theme_idx = self._pre_night_theme % len(THEMES)
+            self.theme_idx = (
+                self._pre_night_theme
+                if self._pre_night_theme != oled_idx
+                else 0
+            ) % len(THEMES)
             self.current_theme = THEMES[self.theme_idx]
             self.screen_dim = self._pre_night_dim
             self._dim_color.a = self.screen_dim
             self.show_toast("Дневной режим")
+        self.root_float.canvas.ask_update()
         self.save_config()
         self._apply_theme()
         self._update_battery(0)
@@ -3477,33 +3543,36 @@ class StandByClockApp(App):
             if getattr(self, "digit_fonts", None)
             else None
         )
-        self.store.put(
-            "config",
-            city_name=self.city_name,
-            lat=self.lat,
-            lon=self.lon,
-            theme_idx=self.theme_idx,
-            temp_unit=self.temp_unit,
-            auto_theme_on_rotate=self.auto_theme_on_rotate,
-            digits_font=cur_font,
-            stretch_digits=self.stretch_digits,
-            glass_mode=self.glass_mode,
-            alarm_hour=self.alarm_hour,
-            alarm_minute=self.alarm_minute,
-            alarm_enabled=self.alarm_enabled,
-            alarm_sound=self.get_selected_sound(),
-            use_24h=self.use_24h,
-            blink_colon=self.blink_colon,
-            screen_dim=self.screen_dim,
-            night_mode=self.night_mode,
-            pre_night_theme=self._pre_night_theme,
-            pre_night_dim=self._pre_night_dim,
-        )
+        try:
+            self.store.put(
+                "config",
+                city_name=self.city_name,
+                lat=self.lat,
+                lon=self.lon,
+                theme_idx=self.theme_idx,
+                temp_unit=self.temp_unit,
+                auto_theme_on_rotate=self.auto_theme_on_rotate,
+                digits_font=cur_font,
+                stretch_digits=self.stretch_digits,
+                glass_mode=self.glass_mode,
+                alarm_hour=self.alarm_hour,
+                alarm_minute=self.alarm_minute,
+                alarm_enabled=self.alarm_enabled,
+                alarm_sound=self.get_selected_sound(),
+                use_24h=self.use_24h,
+                blink_colon=self.blink_colon,
+                screen_dim=self.screen_dim,
+                night_mode=self.night_mode,
+                pre_night_theme=self._pre_night_theme,
+                pre_night_dim=self._pre_night_dim,
+            )
+        except Exception:
+            pass
 
     def set_city(self, name, lat, lon):
         self.city_name = name
-        self.lat = lat
-        self.lon = lon
+        self.lat = float(lat)
+        self.lon = float(lon)
         self.city_lbl.text = name
         self.save_config()
         self.fetch_weather()
@@ -3548,6 +3617,9 @@ class StandByClockApp(App):
         CitySearchModal(self).open()
 
     def fetch_weather(self):
+        if getattr(self, "_weather_loading", False):
+            return
+        self._weather_loading = True
         self.desc_lbl.text = "Обновление..."
         threading.Thread(target=self._weather_worker, daemon=True).start()
 
@@ -3567,60 +3639,84 @@ class StandByClockApp(App):
             Clock.schedule_once(lambda dt: self._on_weather_error())
 
     def _on_weather_loaded(self, data):
+        self._weather_loading = False
         self.weather_data = data
         self._render_weather()
 
     def _on_weather_error(self):
+        self._weather_loading = False
         if not self.weather_data:
             self.desc_lbl.text = "Нет сети (нажмите)"
+        else:
+            self._render_weather()
 
     def _fmt_temp(self, celsius):
+        if celsius is None:
+            return "--°"
         val = celsius * 9 / 5 + 32 if self.temp_unit == "F" else celsius
         return f"{round(val)}°"
 
     def _render_weather(self):
-        if not self.weather_data:
+        if not self.weather_data or not isinstance(self.weather_data, dict):
             return
-        cur = self.weather_data.get("current", {})
-        daily = self.weather_data.get("daily", {})
-        hourly = self.weather_data.get("hourly", {})
+        cur = self.weather_data.get("current") or {}
+        daily = self.weather_data.get("daily") or {}
+        hourly = self.weather_data.get("hourly") or {}
 
-        temp = cur.get("temperature_2m", 0)
-        hum = cur.get("relative_humidity_2m", None)
-        wind = cur.get("wind_speed_10m", 0)
-        code = cur.get("weather_code", 0)
-        is_day = cur.get("is_day", 1)
+        temp = cur.get("temperature_2m")
+        hum = cur.get("relative_humidity_2m")
+        wind = cur.get("wind_speed_10m")
+        code = cur.get("weather_code")
+        is_day = cur.get("is_day")
+
+        if code is None:
+            code = 0
+        if is_day is None:
+            is_day = 1
 
         desc, icon_type = wmo_description_and_type(code)
         self.temp_lbl.text = self._fmt_temp(temp)
         self.desc_lbl.text = desc
         self.icon_widget.set_weather(icon_type, is_day=is_day)
 
-        tmax = daily.get("temperature_2m_max", [temp])[0]
-        tmin = daily.get("temperature_2m_min", [temp])[0]
+        max_list = daily.get("temperature_2m_max") or []
+        min_list = daily.get("temperature_2m_min") or []
+        tmax = max_list[0] if max_list and max_list[0] is not None else temp
+        tmin = min_list[0] if min_list and min_list[0] is not None else temp
         hum_part = f"  •  {round(hum)}%" if hum is not None else ""
+        wind_part = f"  •  {round(wind)} км/ч" if wind is not None else ""
         self.details_lbl.text = (
             f"{self._fmt_temp(tmin)}..{self._fmt_temp(tmax)}"
-            f"{hum_part}  •  {round(wind)} км/ч"
+            f"{hum_part}{wind_part}"
         )
 
-        h_times = hourly.get("time", [])
-        h_temps = hourly.get("temperature_2m", [])
-        h_codes = hourly.get("weather_code", [])
-        now_prefix = cur.get("time", "")[:13]
+        h_times = hourly.get("time") or []
+        h_temps = hourly.get("temperature_2m") or []
+        h_codes = hourly.get("weather_code") or []
+        now_prefix = str(cur.get("time") or "")[:13]
         start_idx = 0
         for idx, t_str in enumerate(h_times):
-            if t_str[:13] >= now_prefix:
+            if str(t_str)[:13] >= now_prefix:
                 start_idx = idx + 1
                 break
 
         for i in range(4):
             pos = start_idx + i
             h_time_lbl, h_icon_w, h_temp_lbl = self.hourly_items[i]
-            if pos < len(h_times):
-                h_time_lbl.text = h_times[pos][11:16]
-                _, ic = wmo_description_and_type(h_codes[pos])
-                hr = int(h_times[pos][11:13])
+            if (
+                pos < len(h_times)
+                and pos < len(h_temps)
+                and pos < len(h_codes)
+                and len(str(h_times[pos])) >= 16
+            ):
+                t_val = str(h_times[pos])
+                h_time_lbl.text = t_val[11:16]
+                c_val = h_codes[pos] if h_codes[pos] is not None else 0
+                _, ic = wmo_description_and_type(c_val)
+                try:
+                    hr = int(t_val[11:13])
+                except ValueError:
+                    hr = 12
                 h_icon_w.set_weather(ic, is_day=1 if 6 <= hr <= 20 else 0)
                 h_temp_lbl.text = self._fmt_temp(h_temps[pos])
 
