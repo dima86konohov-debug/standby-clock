@@ -4,12 +4,17 @@ package.name = glassclock
 package.domain = org.glassclock.app
 
 source.dir = .
-source.include_exts = py,png,jpg,kv,ttf,otf,json,mp3,ogg,wav
-source.exclude_dirs = tests, bin, venv, .git, .github, .buildozer, keystore
+source.include_exts = py,png,jpg,kv,ttf,otf,TTF,OTF,json,mp3,ogg,wav,m4a,aac,flac,opus,MP3,OGG,WAV,M4A
+source.exclude_dirs = tests, bin, venv, .git, .github, .buildozer, keystore, fonts2
 
 version = 1.0.0
 
 requirements = python3,kivy==2.3.1,pillow,openssl,certifi,pyjnius
+
+icon.filename = %(source.dir)s/icon.png
+presplash.filename = %(source.dir)s/icon.png
+icon.adaptive_foreground.filename = %(source.dir)s/icon_fg.png
+icon.adaptive_background.filename = %(source.dir)s/icon_bg.png
 
 orientation = all
 fullscreen = 1
@@ -24,8 +29,6 @@ android.ndk = 28c
 android.archs = arm64-v8a,armeabi-v7a
 android.accept_sdk_license = True
 android.release_artifact = apk
-
-# icon.filename = %(source.dir)s/icon.png
 
 [buildozer]
 log_level = 2
